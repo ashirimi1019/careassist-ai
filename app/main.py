@@ -1,15 +1,31 @@
-"""FastAPI app. M3: /healthz + /chat. /approve, /devices, /audit, / land in M4+."""
+"""FastAPI app. M4 surface: /healthz /chat /approve /devices/{id} /audit.
+
+The two-call approval boundary lives here in route form: /chat can only ever
+return a proposal (nothing written); /approve verifies HMAC + expiry +
+single-use and is the ONLY route that writes a ticket. The /approve handler
+imports nothing from app.llm or app.pipeline — zero model calls on that path
+is structural, not a convention.
+"""
 
 from functools import lru_cache
 
 from fastapi import FastAPI, HTTPException
 
+from app import audit
 from app.config import settings  # noqa: F401 — imported so invalid config fails at boot
 from app.embeddings import EmbeddingProviderUnavailable, select_provider
 from app.llm import AnthropicLLM
 from app.pipeline import Pipeline
 from app.retrieval import Retriever
-from app.schemas import ChatRequest, ChatResponse
+from app.schemas import (
+    ApprovalRequest,
+    AuditReceipt,
+    ChatRequest,
+    ChatResponse,
+    DeviceRecord,
+)
+from app.tools.devices import get_device
+from app.tools.tickets import ApprovalError, execute
 
 app = FastAPI(title="CareAssist AI")
 
@@ -32,3 +48,25 @@ def chat(request: ChatRequest) -> ChatResponse:
     except (EmbeddingProviderUnavailable, NotImplementedError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return pipeline.run(request)
+
+
+@app.post("/approve")
+def approve(request: ApprovalRequest) -> AuditReceipt:
+    """Execute an approved proposal. Zero LLM calls; all failures 403, zero writes."""
+    try:
+        return execute(request)
+    except ApprovalError as exc:
+        raise HTTPException(status_code=403, detail=exc.reason) from exc
+
+
+@app.get("/devices/{device_id}")
+def device(device_id: str) -> DeviceRecord:
+    record = get_device(device_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"unknown device {device_id!r}")
+    return record
+
+
+@app.get("/audit")
+def audit_log() -> list[AuditReceipt]:
+    return audit.list_receipts()

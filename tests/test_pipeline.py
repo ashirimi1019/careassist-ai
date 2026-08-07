@@ -73,6 +73,8 @@ class FakeLLM:
 def good_draft_json(
     citation: str = "handpiece-x200#1::Lubricate with one spray of approved turbine oil",
     answer: str = "Lubricate with one spray of approved turbine oil before every autoclave cycle.",
+    needs_ticket: bool = False,
+    ticket_draft: dict | None = None,
 ) -> str:
     return json.dumps(
         {
@@ -80,18 +82,22 @@ def good_draft_json(
             "answer_markdown": answer,
             "citations": [citation],
             "confidence": 0.9,
-            "needs_ticket": False,
-            "ticket_draft": None,
+            "needs_ticket": needs_ticket,
+            "ticket_draft": ticket_draft,
         }
     )
 
 
-def run(chunks: list[ScoredChunk], outputs: list[str]):
+def run(
+    chunks: list[ScoredChunk],
+    outputs: list[str],
+    message: str = "Why does the X200 overheat?",
+):
     from app.schemas import ChatRequest
 
     fake_llm = FakeLLM(outputs)
     pipeline = Pipeline(retriever=FakeRetriever(chunks), llm_client=fake_llm)
-    response = pipeline.run(ChatRequest(session_id="s1", message="Why does the X200 overheat?"))
+    response = pipeline.run(ChatRequest(session_id="s1", message=message))
     return response, fake_llm
 
 
@@ -188,3 +194,90 @@ def test_metering_populated():
     assert m.latency_ms > 0
     assert m.retrieval_top_score == 0.75
     assert m.escalated is False
+
+
+# --- M4: read tools, templated warranty, proposal ---------------------------
+
+
+@pytest.fixture()
+def isolated_ticket_stores(tmp_path, monkeypatch):
+    from app import audit
+    from app.tools import tickets
+
+    tickets.reset_state()
+    monkeypatch.setattr(tickets, "TICKETS_PATH", tmp_path / "tickets.jsonl")
+    monkeypatch.setattr(audit, "AUDIT_PATH", tmp_path / "audit.jsonl")
+    yield tickets
+    tickets.reset_state()
+
+
+def test_device_mention_runs_read_tools_and_templates_warranty():
+    response, _ = run(
+        [make_chunk()],
+        [good_draft_json()],
+        message="Is device DEV-1001 still under warranty? It overheats too.",
+    )
+    assert response.status == "answered"
+    names = [c.name for c in response.tool_calls]
+    assert names == ["device_lookup", "warranty_check"]
+    assert all(c.deterministic for c in response.tool_calls)
+    # The numeric warranty sentence is templated from WarrantyResult.
+    assert "**Warranty status for DEV-1001**" in response.answer_markdown
+    assert "rules=wr-" in response.answer_markdown
+
+
+def test_draft_numeral_from_tool_result_passes_grounding():
+    draft = good_draft_json(
+        answer="For DEV-1001: lubricate with one spray of approved turbine oil."
+    )
+    response, fake = run(
+        [make_chunk()],
+        [draft],
+        message="Help with dev-1001 overheating",
+    )
+    # "1001" appears in no chunk but does appear in the tool results.
+    assert response.status == "answered"
+    assert len(fake.calls) == 1
+
+
+def test_no_device_mention_means_no_tool_calls():
+    response, _ = run([make_chunk()], [good_draft_json()])
+    assert response.tool_calls == []
+    assert "Warranty status" not in response.answer_markdown
+
+
+def test_ticket_request_yields_proposal_with_zero_writes(isolated_ticket_stores):
+    tickets = isolated_ticket_stores
+    draft = good_draft_json(
+        needs_ticket=True,
+        ticket_draft={
+            "title": "X200 overheating after lubrication",
+            "body": "Persistent overheating suggests worn turbine bearings.",
+            "severity": "medium",
+        },
+    )
+    response, _ = run(
+        [make_chunk()],
+        [draft],
+        message="Open a ticket for DEV-1001, it keeps overheating.",
+    )
+    assert response.status == "awaiting_approval"
+    p = response.proposal
+    assert p is not None
+    assert p.device_id == "DEV-1001"
+    assert p.severity == "medium"
+    assert p.title == "X200 overheating after lubrication"
+    assert p.approval_token and p.expires_at is not None
+    assert p.citations == response.citations
+    # Nothing written anywhere: proposing has no side effects.
+    assert not tickets.TICKETS_PATH.exists()
+    from app import audit
+
+    assert audit.list_receipts() == []
+
+
+def test_needs_ticket_without_draft_stays_answered(isolated_ticket_stores):
+    draft = good_draft_json(needs_ticket=True, ticket_draft=None)
+    response, _ = run([make_chunk()], [draft])
+    assert response.status == "answered"
+    assert response.proposal is None

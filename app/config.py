@@ -43,6 +43,9 @@ class Settings(BaseSettings):
 
     retrieval_top_k: int = Field(default=5, ge=1)
 
+    # How long a minted approval token stays valid (seconds).
+    approval_ttl_seconds: int = Field(default=600, ge=1)
+
     # Signs approval tokens server-side; the model never sees this value.
     # Defaults to a per-process random secret so a dev boot never runs with a
     # known key; set CAREASSIST_HMAC_SECRET to keep tokens valid across restarts.

@@ -15,8 +15,10 @@ string must be "<chunk_id>::<verbatim quote>" so the model supplies both the
 source ID and the evidence span. Anything that does not parse fails closed.
 """
 
+import json
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 from app.retrieval import ScoredChunk
 from app.schemas import AssistantDraft, Citation
@@ -57,7 +59,11 @@ def parse_citation(raw: str) -> tuple[str, str] | None:
     return chunk_id, quote
 
 
-def verify(draft: AssistantDraft, retrieved: list[ScoredChunk]) -> GroundingResult:
+def verify(
+    draft: AssistantDraft,
+    retrieved: list[ScoredChunk],
+    tool_results: list[Any] | None = None,
+) -> GroundingResult:
     by_id = {c.chunk_id: c for c in retrieved}
     errors: list[str] = []
     citations: list[Citation] = []
@@ -94,14 +100,17 @@ def verify(draft: AssistantDraft, retrieved: list[ScoredChunk]) -> GroundingResu
             )
         )
 
+    sources = [c.text for c in retrieved] + [
+        json.dumps(r, default=str) for r in (tool_results or [])
+    ]
     allowed = _numeral_variants(
-        set().union(*(_numerals(c.text) for c in retrieved)) if retrieved else set()
+        set().union(*(_numerals(s) for s in sources)) if sources else set()
     )
-    # M4 will add tool-result numerals to `allowed`; M3 has no tools in the path.
     for numeral in sorted(_numerals(draft.answer_markdown)):
         if numeral not in allowed and numeral.replace(",", "") not in allowed:
             errors.append(
-                f"answer contains numeral {numeral!r} that appears in no retrieved chunk"
+                f"answer contains numeral {numeral!r} that appears in neither a "
+                "retrieved chunk nor a tool result"
             )
 
     return GroundingResult(ok=not errors, errors=errors, citations=citations)

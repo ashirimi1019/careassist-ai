@@ -1,20 +1,28 @@
 """The ordered steps — the ONLY orchestrator.
 
-M3 scope: ingress → retrieve → refusal floor → content guard → draft (cheap
-model, structured output) → validate → ground → respond. The repair ladder is
-hard-capped: one draft plus at most one repair, shared between schema failure
-and grounding failure, enforced by a call budget. Read tools and proposals
-(M4), the escalation router (M5), and the input injection scan (M6) land in
-later milestones on this same spine.
+M4 spine: ingress → retrieve → refusal floor → content guard → draft (cheap
+model, structured output) → validate → read tools → ground → propose? →
+respond. The repair ladder stays hard-capped at one draft plus one repair.
+The escalation router (M5) and the input injection scan (M6) land later.
 
-The LLM never gates anything here: retrieval scores decide refusal, Python
-verifies grounding, and there is no tool execution on this path at all.
+Determinism contract:
+- Tool arguments come from deterministic Python extraction (device IDs match
+  a fixed registry pattern), never from model output. The LLM's `intent` is
+  advisory and gates nothing.
+- Warranty eligibility comes exclusively from tools/warranty.py through the
+  typed registry; the numeric warranty sentence is TEMPLATED from
+  WarrantyResult, not freely written by the model.
+- The model can propose a ticket (needs_ticket + ticket_draft) but the
+  proposal only mints a server-signed token; nothing is written until
+  POST /approve, a separate request with zero model calls.
 """
 
 import json
+import re
 import time
 import uuid
-from typing import Protocol
+from datetime import date
+from typing import Any, Protocol
 
 from pydantic import ValidationError
 
@@ -22,11 +30,26 @@ from app import grounding, llm
 from app.config import PRICES_USD_PER_MTOK, settings
 from app.guards import neutralize_chunk
 from app.retrieval import ScoredChunk
-from app.schemas import AssistantDraft, ChatRequest, ChatResponse, Citation, Metering
+from app.schemas import (
+    AssistantDraft,
+    ChatRequest,
+    ChatResponse,
+    Citation,
+    Metering,
+    TicketProposal,
+    ToolCall,
+    WarrantyResult,
+)
+from app.tools import execute_read_tool
+from app.tools import tickets
 
 # One draft + at most one repair. The third call (escalation) arrives with the
 # router in M5; settings.max_model_calls_per_request stays the outer bound.
 M3_MAX_MODEL_CALLS = 2
+
+# Device IDs follow the registry's fixed format; extraction is a pure
+# function of the user message, so the tool path never depends on the model.
+_DEVICE_ID_RE = re.compile(r"\bDEV-\d+\b", re.IGNORECASE)
 
 # Templated refusal: deterministic, and deliberately numeral-free so the
 # must_refuse invariant ("no numerals absent from retrieved chunks") can
@@ -81,6 +104,39 @@ class _Meter:
         ) / 1_000_000
 
 
+def extract_device_ids(message: str) -> list[str]:
+    """Ordered, de-duplicated device IDs mentioned in the message."""
+    seen: list[str] = []
+    for match in _DEVICE_ID_RE.findall(message):
+        canonical = match.upper()
+        if canonical not in seen:
+            seen.append(canonical)
+    return seen
+
+
+def warranty_sentence(w: WarrantyResult) -> str:
+    """The numeric warranty sentence — templated, never model-written."""
+    tail = f"[reason={w.reason_code}, rules={w.rule_version}]"
+    if w.covered:
+        return (
+            f"**Warranty status for {w.device_id}** (plan: {w.plan}): covered "
+            f"through {w.coverage_end} — {w.days_remaining} days remaining. {tail}"
+        )
+    if w.reason_code == "UNKNOWN_DEVICE":
+        return (
+            f"**Warranty status for {w.device_id}**: this device is not in the "
+            f"registry, so no coverage applies. {tail}"
+        )
+    if w.coverage_end is not None:
+        return (
+            f"**Warranty status for {w.device_id}** (plan: {w.plan}): not "
+            f"covered — coverage ended {w.coverage_end}. {tail}"
+        )
+    return (
+        f"**Warranty status for {w.device_id}** (plan: {w.plan}): not covered. {tail}"
+    )
+
+
 class Pipeline:
     def __init__(self, retriever: Retrieverish, llm_client: llm.LLMClient) -> None:
         self.retriever = retriever
@@ -98,7 +154,7 @@ class Pipeline:
         # Refusal floor: nothing relevant enough → refuse without a model call.
         if top_score < settings.refuse_floor:
             return self._respond(
-                trace_id, "refused", REFUSAL_TEXT, [], meter, started, top_score
+                trace_id, "refused", REFUSAL_TEXT, [], [], None, meter, started, top_score
             )
 
         prompt = llm.build_user_prompt(
@@ -114,41 +170,86 @@ class Pipeline:
         if draft is None:
             # Structured failure: two invalid outputs. Never a fabricated answer.
             return self._respond(
-                trace_id, "refused", REFUSAL_TEXT, [], meter, started, top_score
+                trace_id, "refused", REFUSAL_TEXT, [], [], None, meter, started, top_score
             )
 
         # An empty citations list is the model's honest "not covered" signal,
         # not an error — refuse without burning the repair call.
         if not draft.citations:
             return self._respond(
-                trace_id, "refused", REFUSAL_TEXT, [], meter, started, top_score
+                trace_id, "refused", REFUSAL_TEXT, [], [], None, meter, started, top_score
             )
 
+        # Read tools: deterministic Python, args extracted from the message —
+        # ground truth for every device/warranty number in the response.
+        tool_calls, tool_results, warranty_results = self._run_read_tools(request.message)
+
         # Grounding hard gate, with one repair attempt if the budget allows.
-        result = grounding.verify(draft, retrieved)
+        result = grounding.verify(draft, retrieved, tool_results)
         if not result.ok and budget.remaining:
             repaired, _, _ = self._draft(
                 llm.build_repair_prompt(prompt, raw, result.errors), budget, meter
             )
             if repaired is not None and repaired.citations:
                 draft = repaired
-                result = grounding.verify(draft, retrieved)
+                result = grounding.verify(draft, retrieved, tool_results)
         if not result.ok:
             return self._respond(
-                trace_id, "refused", REFUSAL_TEXT, [], meter, started, top_score
+                trace_id, "refused", REFUSAL_TEXT, [], tool_calls, None, meter, started, top_score
             )
 
-        # M4 turns needs_ticket=true into a TicketProposal + awaiting_approval;
-        # in M3 the flag is carried in the draft but nothing is proposed.
+        # Compose: model prose (grounded) + templated warranty sentences (Python).
+        answer = draft.answer_markdown
+        if warranty_results:
+            answer = answer + "\n\n" + "\n\n".join(
+                warranty_sentence(w) for w in warranty_results
+            )
+
+        # Propose? The model may only ask; minting writes nothing anywhere.
+        proposal: TicketProposal | None = None
+        status = "answered"
+        if draft.needs_ticket and draft.ticket_draft is not None:
+            device_ids = extract_device_ids(request.message)
+            proposal = tickets.propose(
+                device_id=device_ids[0] if device_ids else "UNKNOWN",
+                severity=draft.ticket_draft.severity,
+                title=draft.ticket_draft.title,
+                body=draft.ticket_draft.body,
+                citations=result.citations,
+                trace_id=trace_id,
+            )
+            status = "awaiting_approval"
+
         return self._respond(
             trace_id,
-            "answered",
-            draft.answer_markdown,
+            status,
+            answer,
             result.citations,
+            tool_calls,
+            proposal,
             meter,
             started,
             top_score,
         )
+
+    def _run_read_tools(
+        self, message: str
+    ) -> tuple[list[ToolCall], list[Any], list[WarrantyResult]]:
+        tool_calls: list[ToolCall] = []
+        tool_results: list[Any] = []
+        warranty_results: list[WarrantyResult] = []
+        for device_id in extract_device_ids(message):
+            _, lookup_call = execute_read_tool("device_lookup", {"device_id": device_id})
+            tool_calls.append(lookup_call)
+            tool_results.append(lookup_call.result)
+            warranty, warranty_call = execute_read_tool(
+                "warranty_check",
+                {"device_id": device_id, "as_of": date.today().isoformat()},
+            )
+            tool_calls.append(warranty_call)
+            tool_results.append(warranty_call.result)
+            warranty_results.append(warranty)
+        return tool_calls, tool_results, warranty_results
 
     def _draft(
         self, prompt: str, budget: _Budget, meter: _Meter
@@ -171,6 +272,8 @@ class Pipeline:
         status: str,
         answer_markdown: str,
         citations: list[Citation],
+        tool_calls: list[ToolCall],
+        proposal: TicketProposal | None,
         meter: _Meter,
         started: float,
         top_score: float,
@@ -181,8 +284,8 @@ class Pipeline:
             status=status,  # type: ignore[arg-type]  # Literal narrowed by callers
             answer_markdown=answer_markdown,
             citations=citations,
-            tool_calls=[],  # read tools land in M4
-            proposal=None,  # proposals land in M4
+            tool_calls=tool_calls,
+            proposal=proposal,
             metering=Metering(
                 model=model,
                 escalated=False,  # router lands in M5
