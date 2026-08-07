@@ -51,9 +51,8 @@ class FakeRetriever:
 class FakeLLM:
     """Returns queued raw outputs; records every prompt it was given."""
 
-    model = settings.cheap_model
-
-    def __init__(self, outputs: list[str]) -> None:
+    def __init__(self, outputs: list[str], model: str = settings.cheap_model) -> None:
+        self.model = model
         self.outputs = list(outputs)
         self.calls: list[dict] = []
 
@@ -75,13 +74,14 @@ def good_draft_json(
     answer: str = "Lubricate with one spray of approved turbine oil before every autoclave cycle.",
     needs_ticket: bool = False,
     ticket_draft: dict | None = None,
+    confidence: float = 0.9,
 ) -> str:
     return json.dumps(
         {
             "intent": "equipment_question",
             "answer_markdown": answer,
             "citations": [citation],
-            "confidence": 0.9,
+            "confidence": confidence,
             "needs_ticket": needs_ticket,
             "ticket_draft": ticket_draft,
         }
@@ -281,3 +281,210 @@ def test_needs_ticket_without_draft_stays_answered(isolated_ticket_stores):
     response, _ = run([make_chunk()], [draft])
     assert response.status == "answered"
     assert response.proposal is None
+
+
+# --- M5: deterministic routing and complete metering -------------------------
+#
+# All escalation is driven by application-measurable signals through
+# router.decide(); the strong tier is a second injected client. No live keys.
+
+from app import llm as llm_module
+
+
+class FailingLLM:
+    """Simulates a provider outage/timeout; records attempted calls."""
+
+    def __init__(self, model: str = settings.cheap_model) -> None:
+        self.model = model
+        self.calls: list[dict] = []
+
+    def complete(self, *, system: str, user: str, schema: dict) -> LLMResult:
+        self.calls.append({"system": system, "user": user, "schema": schema})
+        raise llm_module.ProviderError("simulated provider failure")
+
+
+def run2(
+    chunks,
+    cheap,
+    strong,
+    message: str = "Why does the X200 overheat?",
+):
+    """Pipeline with both tiers wired. cheap/strong are LLM fakes."""
+    from app.schemas import ChatRequest
+
+    pipeline = Pipeline(
+        retriever=FakeRetriever(chunks), llm_client=cheap, strong_llm_client=strong
+    )
+    response = pipeline.run(ChatRequest(session_id="s1", message=message))
+    return response
+
+
+BAND_SCORE = (settings.refuse_floor + settings.escalate_floor) / 2  # in the band
+
+
+def strong_fake(outputs: list[str]) -> FakeLLM:
+    return FakeLLM(outputs, model=settings.strong_model)
+
+
+def test_easy_request_stays_on_cheap_model():
+    cheap = FakeLLM([good_draft_json()])
+    strong = strong_fake([])
+    response = run2([make_chunk(score=0.80)], cheap, strong)
+    assert response.status == "answered"
+    assert strong.calls == []  # the strong tier is never touched
+    m = response.metering
+    assert m.escalated is False
+    assert m.escalation_reason is None
+    assert m.initial_model == settings.cheap_model
+    assert m.model == settings.cheap_model
+    assert m.model_calls == 1
+
+
+def test_escalation_band_uses_strong_model():
+    cheap = FakeLLM([good_draft_json()])
+    strong = strong_fake([good_draft_json()])
+    response = run2([make_chunk(score=BAND_SCORE)], cheap, strong)
+    assert response.status == "answered"
+    assert len(cheap.calls) == 1 and len(strong.calls) == 1
+    m = response.metering
+    assert m.escalated is True
+    assert m.escalation_reason == "weak_retrieval"
+    assert m.initial_model == settings.cheap_model
+    assert m.model == settings.strong_model
+    assert m.model_calls == 2
+    # Token and cost totals cover BOTH calls, each at its own model's price.
+    assert m.input_tokens == 2000 and m.output_tokens == 400
+    expected = (1000 * 1.00 + 200 * 5.00) / 1e6 + (1000 * 2.00 + 200 * 10.00) / 1e6
+    assert m.cost_usd_estimated == pytest.approx(expected)
+
+
+def test_validation_failure_triggers_one_bounded_escalation():
+    cheap = FakeLLM(["not json", "still not json"])
+    strong = strong_fake([good_draft_json()])
+    response = run2([make_chunk(score=0.80)], cheap, strong)
+    assert response.status == "answered"
+    assert len(cheap.calls) == 2 and len(strong.calls) == 1  # draft, repair, escalate
+    m = response.metering
+    assert m.escalated is True
+    assert m.escalation_reason == "schema_violation"
+    assert m.model_calls == 3
+
+
+def test_grounding_failure_triggers_one_bounded_escalation():
+    bad = good_draft_json(
+        citation="fabricated#7::Lubricate with one spray of approved turbine oil"
+    )
+    cheap = FakeLLM([bad, bad])  # draft fails grounding; repair fails again
+    strong = strong_fake([good_draft_json()])
+    response = run2([make_chunk(score=0.80)], cheap, strong)
+    assert response.status == "answered"
+    assert len(cheap.calls) == 2 and len(strong.calls) == 1
+    m = response.metering
+    assert m.escalated is True
+    assert m.escalation_reason == "grounding_failure"
+    assert m.model_calls == 3
+
+
+def test_strong_model_failure_terminates_safely():
+    cheap = FakeLLM(["not json", "still not json"])
+    strong = FailingLLM(model=settings.strong_model)
+    response = run2([make_chunk(score=0.80)], cheap, strong)
+    assert response.status == "refused"
+    assert response.answer_markdown == REFUSAL_TEXT
+    assert len(strong.calls) == 1  # exactly one attempt, no retry loop
+    m = response.metering
+    assert m.escalated is True
+    assert m.escalation_reason == "schema_violation"
+    assert m.model_calls == 3  # attempts count against the budget
+
+
+def test_cheap_provider_failure_falls_back_to_strong_once():
+    cheap = FailingLLM()
+    strong = strong_fake([good_draft_json()])
+    response = run2([make_chunk(score=0.80)], cheap, strong)
+    assert response.status == "answered"
+    assert len(cheap.calls) == 1 and len(strong.calls) == 1
+    m = response.metering
+    assert m.escalated is True
+    assert m.escalation_reason == "provider_failure"
+    assert m.model == settings.strong_model
+    # The failed attempt produced no usage; totals cover the strong call only.
+    assert m.input_tokens == 1000 and m.output_tokens == 200
+    assert m.model_calls == 2
+
+
+def test_both_tiers_failing_refuses_without_raising():
+    response = run2(
+        [make_chunk(score=0.80)],
+        FailingLLM(),
+        FailingLLM(model=settings.strong_model),
+    )
+    assert response.status == "refused"
+    assert response.metering.input_tokens == 0
+    assert response.metering.cost_usd_estimated == 0.0
+
+
+def test_missing_required_info_escalates_once():
+    empty = json.loads(good_draft_json())
+    empty["citations"] = []
+    cheap = FakeLLM([json.dumps(empty)])
+    strong = strong_fake([good_draft_json()])
+    response = run2([make_chunk(score=0.80)], cheap, strong)
+    assert response.status == "answered"
+    m = response.metering
+    assert m.escalated is True
+    assert m.escalation_reason == "missing_required_info"
+
+
+def test_no_second_escalation_after_strong_grounding_failure():
+    bad = good_draft_json(
+        citation="fabricated#7::Lubricate with one spray of approved turbine oil"
+    )
+    cheap = FakeLLM([bad])
+    strong = strong_fake([bad, bad])  # escalated draft + one repair, both bad
+    response = run2([make_chunk(score=BAND_SCORE)], cheap, strong)
+    assert response.status == "refused"
+    # Hard cap: draft + escalation + repair = 3 calls, then structured failure.
+    assert len(cheap.calls) + len(strong.calls) <= settings.max_model_calls_per_request
+    assert response.metering.escalated is True
+
+
+def test_metering_reports_tools_and_sources():
+    response = run2(
+        [make_chunk(score=0.80)],
+        FakeLLM([good_draft_json()]),
+        strong_fake([]),
+        message="Is device DEV-1001 still under warranty? It overheats too.",
+    )
+    m = response.metering
+    assert m.tools_used == ["device_lookup", "warranty_check"]
+    assert m.source_ids == ["handpiece-x200#1"]
+    assert m.latency_ms > 0
+    assert m.retrieval_top_score == 0.80
+
+
+def test_refusal_metering_is_zeroed_but_complete():
+    response = run2([make_chunk(score=settings.refuse_floor - 0.05)], FakeLLM([]), strong_fake([]))
+    m = response.metering
+    assert m.model_calls == 0
+    assert m.escalated is False and m.escalation_reason is None
+    assert m.tools_used == [] and m.source_ids == []
+    assert m.initial_model == settings.cheap_model
+
+
+def test_very_low_confidence_alone_stays_on_cheap_model():
+    """Self-reported confidence is telemetry, never a routing signal.
+
+    A rock-bottom confidence value with every observable signal healthy must
+    NOT escalate: the model cannot talk its way onto the stronger tier.
+    """
+    cheap = FakeLLM([good_draft_json(confidence=0.01)])
+    strong = strong_fake([])
+    response = run2([make_chunk(score=0.80)], cheap, strong)
+    assert response.status == "answered"
+    assert strong.calls == []  # strong tier never consulted
+    m = response.metering
+    assert m.escalated is False
+    assert m.escalation_reason is None
+    assert m.model == settings.cheap_model
+    assert m.model_calls == 1

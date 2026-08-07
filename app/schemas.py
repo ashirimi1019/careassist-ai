@@ -36,14 +36,18 @@ class ToolCall(StrictModel):
 
 
 class Metering(StrictModel):
-    model: str
+    model: str  # final model — the model of the LAST call made this request
+    initial_model: str  # the tier the request started on (always the cheap model)
     escalated: bool
-    escalation_reason: str | None = None
-    input_tokens: int = Field(ge=0)
+    escalation_reason: str | None = None  # machine-readable router.EscalationReason
+    model_calls: int = Field(ge=0)  # attempted calls; failed attempts still count
+    input_tokens: int = Field(ge=0)  # summed across every successful call
     output_tokens: int = Field(ge=0)
-    cost_usd_estimated: float = Field(ge=0)  # estimated: hardcoded price table
-    latency_ms: float = Field(ge=0)
+    cost_usd_estimated: float = Field(ge=0)  # per-call, at each call's model price
+    latency_ms: float = Field(ge=0)  # whole-request wall clock
     retrieval_top_score: float
+    tools_used: list[str] = Field(default_factory=list)  # ordered, de-duplicated
+    source_ids: list[str] = Field(default_factory=list)  # cited chunk_ids, ordered
 
 
 # --- LLM contract — the only schema the model ever sees ---------------------

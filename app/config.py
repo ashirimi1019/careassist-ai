@@ -37,9 +37,15 @@ class Settings(BaseSettings):
     # not from memory.
     refuse_floor: float = Field(default=0.40, ge=0.0, le=1.0)
     escalate_floor: float = Field(default=0.55, ge=0.0, le=1.0)
-    confidence_floor: float = Field(default=0.60, ge=0.0, le=1.0)
+    # NOTE: there is deliberately no confidence threshold — the model's
+    # self-reported confidence is telemetry only and never routes.
 
     max_model_calls_per_request: int = Field(default=3, ge=1)
+
+    # M5 routing switches. Escalation fires only on these application-measured
+    # signals; both gates are config, never model output.
+    escalate_on_missing_info: bool = True  # empty-citation draft may try strong once
+    provider_fallback_allowed: bool = True  # cheap-tier API failure may try strong once
 
     retrieval_top_k: int = Field(default=5, ge=1)
 

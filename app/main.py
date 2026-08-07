@@ -12,7 +12,7 @@ from functools import lru_cache
 from fastapi import FastAPI, HTTPException
 
 from app import audit
-from app.config import settings  # noqa: F401 — imported so invalid config fails at boot
+from app.config import settings  # importing also makes invalid config fail at boot
 from app.embeddings import EmbeddingProviderUnavailable, select_provider
 from app.llm import AnthropicLLM
 from app.pipeline import Pipeline
@@ -33,7 +33,13 @@ app = FastAPI(title="CareAssist AI")
 @lru_cache(maxsize=1)
 def get_pipeline() -> Pipeline:
     """Built lazily on first /chat so /healthz stays up without credentials."""
-    return Pipeline(retriever=Retriever(select_provider()), llm_client=AnthropicLLM())
+    return Pipeline(
+        retriever=Retriever(select_provider()),
+        llm_client=AnthropicLLM(model=settings.cheap_model),
+        # claude-sonnet-5 runs adaptive thinking by default when `thinking`
+        # is omitted — disable it so escalation latency stays predictable.
+        strong_llm_client=AnthropicLLM(model=settings.strong_model, disable_thinking=True),
+    )
 
 
 @app.get("/healthz")

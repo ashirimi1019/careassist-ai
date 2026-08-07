@@ -8,8 +8,9 @@ Pydantic model because structured outputs reject numeric range constraints
 (minimum/maximum); Pydantic still enforces those on parse, feeding the repair
 ladder.
 
-M3 uses the cheap tier only; the strong-tier escalation call lands in M5 and
-must pass thinking={"type": "disabled"} per the model-configuration notes.
+Both tiers share this adapter: the cheap default instance, and a strong
+escalation instance constructed with disable_thinking=True per the
+model-configuration notes.
 """
 
 import time
@@ -139,6 +140,14 @@ def build_repair_prompt(original_prompt: str, bad_output: str, errors: list[str]
     )
 
 
+class ProviderError(RuntimeError):
+    """Provider-side failure (API error, timeout, connection loss).
+
+    The single exception type the pipeline handles for its bounded fallback;
+    adapters translate SDK exceptions into this so fakes need no SDK import.
+    """
+
+
 @dataclass(frozen=True)
 class LLMResult:
     text: str
@@ -155,29 +164,41 @@ class LLMClient(Protocol):
 
 
 class AnthropicLLM:
-    """Cheap-tier adapter over the official SDK.
+    """Adapter over the official SDK, one instance per tier.
 
-    No sampling parameters, no thinking config — defaults only, so the same
-    call shape works on both tiers when escalation lands in M5.
+    No sampling parameters — the strong tier rejects non-default temperature/
+    top_p/top_k with a 400, so behavior is steered by prompting only. The
+    escalation instance sets disable_thinking=True: claude-sonnet-5 runs
+    adaptive thinking by default when `thinking` is omitted, which would make
+    escalation latency and token spend unpredictable.
     """
 
     def __init__(
         self,
         model: str | None = None,
         client: anthropic.Anthropic | None = None,
+        disable_thinking: bool = False,
     ) -> None:
         self.model = model or settings.cheap_model
         self._client = client or anthropic.Anthropic()
+        self._disable_thinking = disable_thinking
 
     def complete(self, *, system: str, user: str, schema: dict[str, Any]) -> LLMResult:
         started = time.perf_counter()
-        response = self._client.messages.create(
-            model=self.model,
-            max_tokens=DRAFT_MAX_TOKENS,
-            system=system,
-            messages=[{"role": "user", "content": user}],
-            output_config={"format": {"type": "json_schema", "schema": schema}},
-        )
+        kwargs: dict[str, Any] = {}
+        if self._disable_thinking:
+            kwargs["thinking"] = {"type": "disabled"}
+        try:
+            response = self._client.messages.create(
+                model=self.model,
+                max_tokens=DRAFT_MAX_TOKENS,
+                system=system,
+                messages=[{"role": "user", "content": user}],
+                output_config={"format": {"type": "json_schema", "schema": schema}},
+                **kwargs,
+            )
+        except (anthropic.APIError, anthropic.APIConnectionError) as exc:
+            raise ProviderError(f"{self.model}: {exc}") from exc
         latency_ms = (time.perf_counter() - started) * 1000.0
         text = next((b.text for b in response.content if b.type == "text"), "")
         return LLMResult(
