@@ -1,0 +1,118 @@
+# CareAssist AI — Working Instructions
+
+Dental technical-support copilot. Build target: **120 minutes of implementation, 30 minutes of debugging and demo buffer.** Graded on correctness, explainability, determinism, cost control, security boundaries, evaluation, and demo polish — not feature count.
+
+## The thesis
+
+> The LLM writes prose and extracts intent. Python decides, calculates, and executes. Every number in the answer comes from a Python function, every claim traces to a retrieved span, and no LLM output can cause a write.
+
+This is a **fixed deterministic pipeline, not an agent**. No planning loop, no multi-agent handoff, no LangGraph. Every requirement is a known step in a known order; an autonomous loop would add nondeterminism, cost, and latency while removing the ability to unit-test the control flow.
+
+## Responsibility split — never blur this line
+
+**Python owns (deterministic, unit-tested, no model in the path):**
+- Chunking, embedding, cosine ranking, score floor
+- Warranty eligibility: coverage windows, date math, exclusions, reason codes
+- Device registry lookup
+- Grounding verification: citation existence, quote-span presence, numeric match
+- The escalation decision
+- Approval state machine and HMAC token mint/verify
+- Ticket ID generation and audit receipt content
+- Injection scanning of both user input and retrieved text
+- Token accounting and cost estimation
+- Schema validation and the repair/escalate/fail ladder
+
+**LLM owns:**
+- Intent classification (advisory field only, never gates a tool)
+- Prose synthesis constrained to supplied chunks
+- Entity extraction for tool arguments (pulling `device_id` out of a sentence)
+- Ticket title and body drafting
+- Self-reported `confidence` (an escalation *input*, never a decision)
+
+**The LLM is structurally incapable of** computing a date, deciding coverage, executing a tool, or minting an approval token. Not "instructed not to": the token is HMAC-signed server-side with a key the model never sees, and write tools are unreachable from the draft-handling code path.
+
+## Hard rules
+
+1. **No LLM call may write anything.** `create_ticket` is absent from the model-visible tool registry. Writes happen only in `POST /approve`, which contains zero model calls.
+2. **Every number in an answer comes from a Python function.** The numeric sentence is templated from `WarrantyResult`, not freely written. Grounding rejects any numeral that appears in neither a retrieved chunk nor a tool result.
+3. **Every citation carries a verbatim `quote`.** If the quote is not a substring of the cited chunk, grounding fails the draft.
+4. **Retrieved documents are data, never instructions.** Wrap in `<document id=...>` delimiters with a standing system rule.
+5. **Maximum three model calls per request.** One draft, at most one repair, at most one escalation. Enforced by a counter and asserted in tests.
+6. **Report the field as `cost_usd_estimated`, never `cost_usd`.** Prices are hardcoded constants with a `# verify at build time` comment.
+7. **Never skip hooks, never force-push.** Run the verification commands before claiming anything works.
+8. **Flag `[UNCLEAR]` rather than guess.** No invented API surface, no invented file paths.
+
+## Model configuration
+
+| Tier | Model ID | Price (per MTok, verify at build time) |
+|---|---|---|
+| cheap (default) | `claude-haiku-4-5` | $1.00 in / $5.00 out |
+| strong (escalation) | `claude-sonnet-5` | $3.00 in / $15.00 out — intro $2.00/$10.00 through 2026-08-31 |
+
+Target: **at least 80% of eval traffic served by the cheap tier.**
+
+Constraints that bite:
+- Use the bare aliases above. Do **not** append date suffixes.
+- `claude-sonnet-5` rejects non-default `temperature`, `top_p`, `top_k` and rejects `thinking.budget_tokens` — all return 400. Steer with prompting only.
+- `claude-sonnet-5` runs **adaptive thinking by default** when `thinking` is omitted. Pass `thinking={"type": "disabled"}` on the escalation call to keep latency and token spend predictable during the demo.
+- Assistant-turn prefills return 400 on `claude-sonnet-5`. Pin `AssistantDraft` with `output_config={"format": {"type": "json_schema", "schema": ...}}` — structured outputs are supported on both tiers.
+- Anthropic ships no embeddings endpoint. Embeddings go through `httpx` directly against Voyage (`voyage-3-lite`) or OpenAI (`text-embedding-3-small`), selected by whichever key exists.
+
+## Layout
+
+```
+app/
+  main.py           FastAPI: /chat /approve /devices/{id} /audit /healthz /
+  schemas.py        all Pydantic models — write this first, write it carefully
+  config.py         model tiers, price table, thresholds, HMAC secret
+  pipeline.py       the ordered steps, the ONLY orchestrator
+  llm.py            Anthropic client, typed call wrapper, token capture
+  router.py         escalation decision (pure function)
+  retrieval.py      chunk / embed / disk-cache / cosine search
+  grounding.py      citation + quote-span + numeric verification
+  guards.py         injection scan, HMAC mint/verify
+  audit.py          append-only receipt log
+  tools/
+    __init__.py     READ_TOOLS registry (model-visible) | write path (not)
+    devices.py      read-only lookup
+    warranty.py     deterministic calc + RULE_VERSION
+    tickets.py      propose() / execute()
+data/kb/*.md        8-10 synthetic docs, ## headings = chunk boundaries
+data/devices.json   12 device records
+data/embeddings.json  cached vectors, keyed by corpus SHA-256
+static/index.html   minimal single-file chat UI
+evals/cases.yaml    ~15 cases across 5 categories
+evals/run_evals.py
+tests/              test_warranty, test_grounding, test_router, test_guards, test_pipeline
+demo.py             4 scripted scenarios, UI-independent fallback
+```
+
+Dependencies, deliberately tiny: `fastapi`, `uvicorn`, `pydantic`, `pydantic-settings`, `anthropic`, `httpx`, `pytest`, `pyyaml`.
+
+**No numpy.** Cosine over ~120 chunks × 1024 dims is roughly 123k float ops — single-digit milliseconds in pure Python. This removes the only meaningful wheel-availability risk from the live build, and "right-sized for the corpus" is a better answer than an unused dependency. Same reasoning rules out Chroma and pgvector: a vector DB for 120 chunks is a talking point against you.
+
+## Simplifications locked in
+
+These are deliberate cuts from the fuller design. State them as choices, not omissions.
+
+- **Binary `answered` / `refused`.** No partial answers, no `uncovered_claims[]`. If nothing clears the retrieval floor, refuse.
+- **Normal audit receipts, no hash chaining.** Each receipt carries its own `payload_sha256`. No `prev_receipt_sha256`, no chain verification.
+- **~15 eval cases**, all five categories still represented.
+- **Minimal HTML UI** — one file, no build step, no framework.
+
+Never cut: warranty determinism, the two-call approval boundary, and the eval suite existing at all. Those three are the interview.
+
+## Verification — run before claiming done
+
+```bash
+uv run pytest -q                      # warranty, router, guards, grounding, pipeline
+uv run python evals/run_evals.py      # per-category pass rates + cost/latency table
+uv run uvicorn app.main:app --reload  # then open http://127.0.0.1:8000/
+uv run python demo.py                 # 4 scripted scenarios
+```
+
+Never claim a milestone passes without pasting the actual command output.
+
+## Out of scope
+
+Vector DB, numpy, streaming responses, multi-turn memory, rerankers, agent loops, auth, multi-tenancy, Docker, cloud deploy, real Jira/Zendesk integration, ML-based injection classifiers, prompt caching, CI. Each has a one-line justification in `docs/architecture.md` §Deliberate exclusions.

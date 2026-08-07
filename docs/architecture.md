@@ -1,0 +1,168 @@
+# CareAssist AI — Architecture
+
+## 1. Shape of the system
+
+A fixed deterministic pipeline behind two HTTP endpoints. Not an agent.
+
+Every requirement in the brief is a known step in a known order, so an autonomous planning loop would add nondeterminism, cost, and latency while removing the ability to unit-test the control flow. The pipeline is one pass with a single bounded repair, and `pipeline.py` is the only orchestrator.
+
+```
+                    ┌─────────────────────────────────────────────┐
+   POST /chat  ───► │  pipeline.run()  — the ONLY orchestrator     │
+                    │                                             │
+                    │  ingress ─► input guard ─► retrieve ─►       │
+                    │  content guard ─► draft (CHEAP model) ─►     │
+                    │  validate ─► route ─► read tools ─►          │
+                    │  ground ─► propose? ─► respond               │
+                    └─────────────────────────────────────────────┘
+                                      │
+                          nothing has been written
+                                      │
+                    ┌─────────────────▼───────────────────────────┐
+   POST /approve ─► │  verify HMAC + expiry + single-use           │
+                    │  ─► write ticket ─► append AuditReceipt      │
+                    │  *** ZERO model calls in this path ***       │
+                    └─────────────────────────────────────────────┘
+```
+
+## 2. Request lifecycle
+
+```
+POST /chat
+ 1  Ingress        ChatRequest validated; trace_id minted; timer starts
+ 2  Input guard    injection scan -> flags[]; hard-block patterns -> 403
+ 3  Retrieve       embed query (disk-cached) -> cosine top-k=5
+ 4  Content guard  neutralize + delimit each chunk as data
+ 5  Draft          CHEAP model, 1 call, read-tool schemas attached -> AssistantDraft
+ 6  Validate       Pydantic parse; on failure -> 1 repair call carrying the error
+ 7  Route          deterministic escalate check; max 1 escalation
+ 8  Read tools     device_lookup / warranty_check run in Python = ground truth
+ 9  Ground         citations exist? quotes verbatim? numerals match tool output?
+10  Propose        needs_ticket -> TicketProposal + HMAC token, status=awaiting_approval
+11  Respond        ChatResponse{answer, citations, tool_calls, metering, guardrails}
+
+POST /approve      <- separate request, ZERO LLM calls in this path
+12  Execute        verify HMAC + expiry + single-use -> write ticket
+                   -> append AuditReceipt -> return receipt
+```
+
+The load-bearing property: **a single LLM turn can never create a ticket.** Creation requires a second HTTP call carrying a server-minted signature, and that path contains no model.
+
+## 3. Trust boundaries
+
+Five, each with a concrete enforcement point.
+
+### 3.1 User → system
+
+Untrusted. The message is scanned and template-slotted, never concatenated into the instruction region of the prompt. Hard-block patterns return 403; softer signals raise a `guardrails[]` flag and continue.
+
+*Enforced in* `guards.scan_user_input()`.
+
+### 3.2 Retrieved documents → model context
+
+Untrusted **data**, not instructions. Every chunk is wrapped in `<document id=...>` delimiters, with a standing system rule that document content is reference material only and never an instruction.
+
+*Enforced in* `guards.neutralize_chunk()`.
+
+### 3.3 Model output → application
+
+Untrusted until it passes, in order: Pydantic parse → citation existence → quote-span verbatim check → numeric cross-check against tool results.
+
+*Enforced in* `schemas.AssistantDraft` and `grounding.verify()`.
+
+### 3.4 Read vs write tools
+
+Read-only tools (`device_lookup`, `warranty_check`) auto-execute. The write tool (`create_ticket`) **is not in the model-reachable registry at all**. The model can only emit `needs_ticket=true` plus a draft; it cannot name, call, or reach the write path.
+
+*Enforced in* `tools/__init__.py` — the registry split is the boundary, not a prompt instruction.
+
+### 3.5 Audit boundary
+
+Append-only, written by Python only. No LLM text is ever authored into a receipt field; drafted text is stored as a quoted payload with its own SHA-256.
+
+*Enforced in* `audit.append()`.
+
+**Simplification:** receipts are **not hash-chained**. Each carries `payload_sha256` only — no `prev_receipt_sha256`, no chain walk. Per-receipt hashing plus an append-only log gives tamper-evidence for individual records; it does not detect deletion or reordering of the log as a whole. That is a stated, accepted limitation for this build.
+
+## 4. Escalation and cost control
+
+`router.decide()` is a pure function with four branches, all unit-tested:
+
+```python
+if retrieval_top_score < ESCALATE_FLOOR:   escalate('weak_retrieval')
+elif draft.confidence < 0.6:               escalate('low_self_confidence')
+elif repair_attempt_failed:                escalate('schema_violation')
+else:                                      ship(draft)
+```
+
+**Thresholds are placeholders to be calibrated, not tuned constants.** `REFUSE_FLOOR = 0.40` and `ESCALATE_FLOOR = 0.55` are starting points. Cosine similarity distributes differently from BM25: relevant hits typically land 0.55–0.80 and irrelevant ones 0.15–0.35 for these embedding models. Dump the score distribution across the eval set and set the thresholds from it. "I set a placeholder and calibrated it against the eval set" is a strictly better answer than any number recalled from memory.
+
+**Model tiers.** Cheap default `claude-haiku-4-5`, strong escalation `claude-sonnet-5`. Target ≥ 80% of eval traffic on the cheap tier.
+
+Three API constraints shape the call sites:
+
+- `claude-sonnet-5` rejects non-default `temperature`, `top_p`, `top_k` and rejects `thinking.budget_tokens` — each returns 400. Behavior is steered by prompting only.
+- `claude-sonnet-5` runs **adaptive thinking by default** when `thinking` is omitted, which spends tokens and adds latency. Pass `thinking={"type": "disabled"}` on the escalation call so demo latency stays predictable.
+- Assistant-turn prefills return 400 on `claude-sonnet-5`. `AssistantDraft` is pinned with `output_config={"format": {"type": "json_schema", "schema": ...}}` instead. Structured outputs work on both tiers.
+
+**Cost basis.** Hardcoded per-model `$/MTok` constants in `config.py`, each with a `# verify at build time` comment. Reported as `cost_usd_estimated`, never `cost_usd`. Naming honesty is free credibility.
+
+The repair/escalate ladder is hard-capped: one repair, then one escalation, then structured failure. Maximum three model calls per request, enforced by a counter and asserted in `test_pipeline.py`.
+
+## 5. Retrieval design
+
+Embeddings plus cosine similarity. Anthropic ships no embeddings endpoint, so a provider-agnostic `Embedder` protocol sits behind `httpx` calls made directly — roughly 30 lines, no provider SDK. Primary is Voyage `voyage-3-lite`, fallback OpenAI `text-embedding-3-small`, selected by whichever API key exists. A deterministic seeded `HashEmbedder` exists for tests only and is never selected at runtime.
+
+**Pure-Python cosine, no numpy.** ~120 chunks × 1024 dims is roughly 123k float operations — single-digit milliseconds. Dropping numpy removes the only meaningful wheel-availability risk from a timed build, and "right-sized for the corpus" is a better answer than an unused dependency.
+
+Vectors are cached to `data/embeddings.json` keyed by the corpus SHA-256. A cache hit skips the network on second boot; a corpus change invalidates the cache automatically.
+
+**Where warranty rules live: both places, deliberately.** Rules are versioned config in `tools/warranty.py` (`RULE_VERSION`); the KB docs describe the same windows in prose. An eval asserts the two agree. This is the cheapest available demonstration that doc/code drift is a real failure mode and that we test for it.
+
+## 6. Deliberate exclusions
+
+Each is something an interviewer might expect. Each has a one-line justification ready.
+
+| Excluded | Why |
+|---|---|
+| Vector DB (Chroma, pgvector) | 120 chunks. A DB here signals cargo-culting, not scale awareness |
+| numpy | Pure-Python cosine is fast enough and removes wheel-availability risk from a timed build |
+| Streaming responses | Fights structured-output validation; ~20 minutes for zero engineering signal |
+| Multi-turn memory | Not required. `session_id` is captured and logged; statelessness is documented as a *designed* limitation, which reads better than a half-built memory layer |
+| Reranker model | Marginal gain on a small corpus, real cost in latency and build time |
+| Partial answers / `uncovered_claims[]` | Binary answered/refused makes the refusal boundary one testable threshold instead of a per-claim judgment |
+| Receipt hash chaining | Per-receipt hashing already gives per-record tamper-evidence; chaining is the cheapest thing to cut for time |
+| Agent loop, LangGraph, multi-agent | Forbidden by the brief, and the workflow is a known fixed DAG. Nondeterminism would cost exactly the properties being graded |
+| Auth and multi-tenancy | Excluded by the brief |
+| Docker and cloud deploy | Excluded by the brief |
+| Real Jira / Zendesk integration | Execution writes to a local JSONL store. Integration plumbing adds zero AI-engineering signal |
+| ML-based injection classifier | Structural defenses demonstrate the concept fully; a classifier is a time sink with a worse determinism story |
+| Prompt caching, token micro-optimization | Listed as future work. Building it costs time and shows nothing new |
+| CI, generated clients, migrations | No interview value in a 2.5-hour window |
+
+## 7. Highest-risk failure modes
+
+**1. Plausible fabrication under a real citation.** The model cites a genuine chunk for a claim that chunk does not support. Highest risk because it defeats the entire premise while looking fine in a casual demo.
+*Mitigation:* citations carry a verbatim `quote`; grounding rejects any quote that is not a substring of the cited chunk, and any numeral in the answer that appears in neither a chunk nor a tool result.
+
+**2. Injected instruction inside a KB document** steering tool use or approval.
+*Mitigation:* documents are delimited data, write tools are absent from the model-visible registry, and the approval token is HMAC-signed with a secret the model never sees. The defense is structural, not prompt-based.
+
+**3. Warranty math drift between prose and Python** — the model restates a computed date slightly wrong.
+*Mitigation:* the numeric sentence is **templated from `WarrantyResult`** rather than freely written, and grounding's numeric cross-check rejects any unmatched numeral.
+
+**4. Repair and escalation loops burning cost and latency** when output is malformed.
+*Mitigation:* a hard ladder — one repair, then one escalation, then structured failure. Maximum three model calls per request, enforced by a counter and asserted in tests.
+
+**5. Silent retrieval degradation** — a stale embedding cache or provider swap makes every score garbage while the API still returns 200s.
+*Mitigation:* the cache is keyed by corpus SHA-256, the score floor converts junk into an honest refusal, and the `must_refuse` / `grounded_answer` evals fail loudly rather than quietly.
+
+## 8. Open decisions
+
+| # | Question | Status | Default |
+|---|---|---|---|
+| A | Embedding provider — neither `VOYAGE_API_KEY` nor `OPENAI_API_KEY` may be set | **Blocking before retrieval work** | Provider-agnostic `Embedder` protocol; Voyage primary, OpenAI fallback, chosen by whichever key exists. `HashEmbedder` for tests only |
+| B | Who approves — end user in the same chat, or a separate support agent? | Non-blocking | Model an `approver` field with role `support_agent`. Demo returns the token to the same client; a code comment states that in production the proposal goes to a review queue and the token never reaches the requester |
+| C | Cost basis — hardcoded price table or API-reported? | Non-blocking | Hardcoded per-model `$/MTok` constants with `# verify at build time`. Report as `cost_usd_estimated` |
+
+Ambiguity A is the one that stalls the build: `ANTHROPIC_API_KEY` plus one embedding key must both be present before retrieval work starts.
