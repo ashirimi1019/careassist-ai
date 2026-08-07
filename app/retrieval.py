@@ -20,6 +20,9 @@ _DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 KB_DIR = _DATA_DIR / "kb"
 CACHE_PATH = _DATA_DIR / "embeddings.json"
 
+# Absolute ceiling on results per query, independent of config (M6).
+MAX_TOP_K = 20
+
 
 class Chunk(BaseModel):
     doc_id: str
@@ -134,7 +137,10 @@ class Retriever:
         return vectors
 
     def retrieve(self, query: str, top_k: int | None = None) -> list[ScoredChunk]:
+        # Hard ceiling (M6): no caller — including one driven by untrusted
+        # input — can widen the result set without bound.
         k = settings.retrieval_top_k if top_k is None else top_k
+        k = max(1, min(k, MAX_TOP_K))
         query_vec = self.provider.embed([query])[0]
         scored = sorted(
             (

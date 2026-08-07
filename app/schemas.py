@@ -118,8 +118,11 @@ class AuditReceipt(StrictModel):
 
 
 class ChatRequest(StrictModel):
-    session_id: str = Field(min_length=1)  # logged, not used for memory (designed)
-    message: str = Field(min_length=1)
+    session_id: str = Field(min_length=1, max_length=128)  # logged, not memory (designed)
+    # The content limit that matters is settings.max_input_chars, enforced in
+    # guards.check_admissible() so it is configurable and emits telemetry.
+    # This ceiling is a coarse backstop at the parse boundary.
+    message: str = Field(min_length=1, max_length=100_000)
 
 
 class ChatResponse(StrictModel):
@@ -134,6 +137,8 @@ class ChatResponse(StrictModel):
 
 
 class ApprovalRequest(StrictModel):
-    proposal_id: str
-    approval_token: str
-    approver: str  # role: support_agent
+    # Bounded at the parse boundary: every field here is attacker-supplied,
+    # and `approver` is written verbatim into the ticket record and receipt.
+    proposal_id: str = Field(min_length=1, max_length=64)
+    approval_token: str = Field(min_length=1, max_length=256)
+    approver: str = Field(min_length=1, max_length=64)  # role: support_agent

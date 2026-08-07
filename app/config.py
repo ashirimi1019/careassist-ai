@@ -47,7 +47,18 @@ class Settings(BaseSettings):
     escalate_on_missing_info: bool = True  # empty-citation draft may try strong once
     provider_fallback_allowed: bool = True  # cheap-tier API failure may try strong once
 
-    retrieval_top_k: int = Field(default=5, ge=1)
+    retrieval_top_k: int = Field(default=5, ge=1, le=20)
+
+    # M6 abuse bounds. Every one is enforced in Python before a model call, so
+    # no input — however malformed or hostile — can drive unbounded spend.
+    # These bound the UNTRUSTED-CONTENT contribution to a prompt at
+    # max_input_chars + retrieval_top_k * max_chunk_chars. Total prompt size is
+    # that plus fixed overhead the attacker does not control: the system
+    # prompt, per-chunk envelope markup, and template boilerplate — and on a
+    # repair call, the prior draft (capped by llm.DRAFT_MAX_TOKENS) and the
+    # validation errors. Bounded, but strictly larger than the figure above.
+    max_input_chars: int = Field(default=4000, ge=1)
+    max_chunk_chars: int = Field(default=4000, ge=1)
 
     # How long a minted approval token stays valid (seconds).
     approval_ttl_seconds: int = Field(default=600, ge=1)

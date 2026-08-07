@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from app import guards
 from app.schemas import DeviceRecord, ToolCall, WarrantyResult
 from app.tools.devices import get_device
 from app.tools.warranty import check_warranty
@@ -96,10 +97,15 @@ def execute_read_tool(name: str, args: dict[str, Any]) -> tuple[Any, ToolCall]:
     """
     spec = READ_TOOLS.get(name)
     if spec is None:
+        guards.record_event("unknown_tool_blocked", tool=guards.safe_ident(name))
         raise UnknownToolError(f"unknown tool {name!r}: not in the read-tool registry")
     try:
         typed_args = spec.args_model.model_validate(args)
     except ValidationError as exc:
+        # Fail closed: no coercion, no partial execution, no untyped fallthrough.
+        guards.record_event(
+            "malformed_tool_args", tool=spec.name, error_count=exc.error_count()
+        )
         raise InvalidToolArgsError(f"invalid arguments for tool {name!r}: {exc}") from exc
 
     started = time.perf_counter()

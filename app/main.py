@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException
 from app import audit
 from app.config import settings  # importing also makes invalid config fail at boot
 from app.embeddings import EmbeddingProviderUnavailable, select_provider
+from app.guards import InputRejected, InputTooLarge, check_admissible
 from app.llm import AnthropicLLM
 from app.pipeline import Pipeline
 from app.retrieval import Retriever
@@ -49,6 +50,17 @@ def healthz() -> dict[str, str]:
 
 @app.post("/chat")
 def chat(request: ChatRequest) -> ChatResponse:
+    # Admission first: an oversized or hard-blocked message is refused before
+    # the retriever or model client is even constructed, so it costs nothing
+    # and its outcome does not depend on provider availability.
+    # 413 for the size bound, 403 for a hard-blocked pattern (SPEC §5).
+    try:
+        check_admissible(request.message)
+    except InputRejected as exc:
+        raise HTTPException(
+            status_code=413 if isinstance(exc, InputTooLarge) else 403,
+            detail={"error": exc.reason, "guardrails": exc.guardrails},
+        ) from exc
     try:
         pipeline = get_pipeline()
     except (EmbeddingProviderUnavailable, NotImplementedError) as exc:

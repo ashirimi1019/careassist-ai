@@ -54,13 +54,21 @@ Five, each with a concrete enforcement point.
 
 ### 3.1 User → system
 
-Untrusted. The message is scanned and template-slotted, never concatenated into the instruction region of the prompt. Hard-block patterns return 403; softer signals raise a `guardrails[]` flag and continue.
+Untrusted. The message is scanned and template-slotted, never concatenated into the instruction region of the prompt. Softer signals raise a `guardrails[]` flag and continue; the one hard-blocked class returns 403; oversized input returns 413.
 
-*Enforced in* `guards.scan_user_input()`.
+*Enforced in* `guards.scan_user_input()`, with `guards.check_admissible()` running the two terminal checks at the HTTP boundary before the retriever or model client is constructed — so a rejected request costs nothing and its outcome does not depend on provider availability.
+
+**The scanners are telemetry and triage, never authorization.** Nothing here is safe *because* a pattern failed to match. A message that evades every regex still cannot mint a token, reach the write tool, or execute a write — those are stopped by §3.3–§3.5. Keyword matching is the weakest control in the system on purpose: it labels attacks for the operator, and the structural controls stop them.
+
+The single exception is credential exfiltration (`hmac secret`, `signing key`, `api key`, `.env`, environment-variable dumps), which is hard-blocked at ingress. Not because the block is load-bearing — the secret is in no prompt regardless — but because no legitimate dental-support question is shaped like it, so refusing costs nothing and keeps hostile text out of the prompt entirely. Scoping the block this narrowly is what keeps the flag meaningful: the KB corpus was grepped for every trigger phrase and matches none.
+
+Poisoned **documents** are flagged but never dropped (§3.2). Dropping would hand a poisoned document a denial-of-retrieval primitive, and it is unnecessary.
 
 ### 3.2 Retrieved documents → model context
 
 Untrusted **data**, not instructions. Every chunk is wrapped in `<document id=...>` delimiters, with a standing system rule that document content is reference material only and never an instruction.
+
+Envelope markup inside a chunk body is defanged **case-insensitively and whitespace-tolerantly** (`</DOCUMENT>`, `< / document >`), because models treat tag-like markup case-insensitively — defanging only the lowercase spelling was a real escape, found in adversarial review and regression-tested. The heading rides in an XML attribute, so quotes and angle brackets are stripped from it too. Bodies are then clamped to `max_chunk_chars`.
 
 *Enforced in* `guards.neutralize_chunk()`.
 
@@ -118,6 +126,20 @@ Three API constraints shape the call sites:
 **Cost basis.** Hardcoded per-model `$/MTok` constants in `config.py`, each with a `# verify at build time` comment. Reported as `cost_usd_estimated`, never `cost_usd`. Naming honesty is free credibility.
 
 The repair/escalate ladder is hard-capped: one repair, then one escalation, then structured failure. Maximum three model calls per request, enforced by a counter and asserted in `test_pipeline.py`.
+
+**Abuse bounds (M6).** Every bound is enforced in Python before spend, so no input can drive unbounded cost:
+
+| Bound | Value | Where |
+|---|---|---|
+| User message length | `max_input_chars` (4000) | `check_admissible()`, before retrieval — 413 |
+| Chunk body in prompt | `max_chunk_chars` (4000) | `neutralize_chunk()` clamps and marks `[truncated]` |
+| Results per query | `retrieval_top_k` (5), ceiling `MAX_TOP_K` (20) | `Retriever.retrieve()` |
+| Model calls | `max_model_calls_per_request` (3) | `_Budget.spend()` |
+| Guardrail event log | 500 entries | bounded `deque` in `guards` |
+
+These bound the **untrusted-content contribution** to a prompt at `max_input_chars + retrieval_top_k * max_chunk_chars`. That is *not* the total prompt size: fixed overhead the attacker does not control is additional — the system prompt, per-chunk envelope markup, and template boilerplate, plus on a repair call the prior draft (capped by `llm.DRAFT_MAX_TOKENS`) and the validation errors. The total is bounded, but strictly larger than the figure above; the claim worth making is that no *attacker-supplied* text can grow it without limit.
+
+`Pipeline.run()` contains **no loop statement** — every ladder rung is written out explicitly, so the call count is a property of the source and not only of the counter. Its only iteration is comprehensions over the already-bounded retrieved set. `test_guards.py` asserts this on the AST.
 
 ## 5. Retrieval design
 

@@ -45,6 +45,20 @@ class ApprovalError(Exception):
         super().__init__(reason)
 
 
+def _reject(reason: str, proposal_id: str) -> ApprovalError:
+    """Record the guardrail event and build the refusal. Never writes.
+
+    Context is the reason code and the proposal id only — the submitted token
+    is deliberately never logged, so telemetry cannot become an oracle. The
+    id is shape-checked because on the unknown-proposal path it is entirely
+    attacker-controlled and would otherwise land in the log verbatim.
+    """
+    guards.record_event(
+        "approval_bypass_blocked", reason=reason, proposal_id=guards.safe_ident(proposal_id)
+    )
+    return ApprovalError(reason)
+
+
 def reset_state() -> None:
     """Test hook: clear process-lifetime proposal/replay state."""
     _PROPOSALS.clear()
@@ -105,12 +119,12 @@ def execute(
 
     stored = _PROPOSALS.get(request.proposal_id)
     if stored is None:
-        raise ApprovalError("unknown proposal_id")
+        raise _reject("unknown proposal_id", request.proposal_id)
     if request.proposal_id in _EXECUTED:
-        raise ApprovalError("proposal already executed (single-use)")
+        raise _reject("proposal already executed (single-use)", request.proposal_id)
     proposal: TicketProposal = stored["proposal"]
     if now > proposal.expires_at:
-        raise ApprovalError("approval token expired")
+        raise _reject("approval token expired", request.proposal_id)
     if not guards.verify_approval_token(
         request.approval_token,
         action=ACTION,
@@ -121,7 +135,9 @@ def execute(
         body=proposal.body,
         expires_at=proposal.expires_at,
     ):
-        raise ApprovalError("approval token invalid for these proposal inputs")
+        raise _reject(
+            "approval token invalid for these proposal inputs", request.proposal_id
+        )
 
     # All checks passed — the write happens exactly once per proposal_id.
     ticket_id = f"TKT-{uuid.uuid4().hex[:10]}"

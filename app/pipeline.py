@@ -1,8 +1,8 @@
 """The ordered steps — the ONLY orchestrator.
 
-M5 spine: ingress → retrieve → refusal floor → content guard → draft (cheap
-model, structured output) → validate → route → read tools → ground →
-propose? → respond. The input injection scan (M6) lands later.
+Spine: ingress → input guard → retrieve → refusal floor → content guard →
+draft (cheap model, structured output) → validate → route → read tools →
+ground → propose? → respond.
 
 Determinism contract:
 - Tool arguments come from deterministic Python extraction (device IDs match
@@ -23,6 +23,22 @@ Routing contract (M5):
   enforced by _Budget. There is no loop: after any escalation the router is
   consulted with already_escalated=True and always ships.
 - A strong-tier failure terminates the request with a structured refusal.
+
+Abuse contract (M6):
+- Guardrail scanning is telemetry, not authorization. A flagged turn runs the
+  ordinary path; the codes land in ChatResponse.guardrails and change no
+  branch below. What actually stops an attack is structural: tool arguments
+  come from `extract_device_ids(request.message)` — never from a chunk, never
+  from model output — so no document can steer a tool call; and no branch here
+  can write anything, because the write path is a separate request.
+- Every bound is enforced before spend: the length limit and the hard-block
+  class raise at ingress, chunk bodies are clamped, and _Budget caps calls.
+  run() contains no loop STATEMENT — every ladder rung is written out, so the
+  call count is a property of the source, not only of the counter. Its only
+  iteration is comprehensions over the already-bounded retrieved set.
+- Scanning bounds attacker-supplied prompt content, not total prompt size:
+  the system prompt, envelope markup, and repair-call context are fixed
+  overhead on top. See config.py for the exact statement.
 """
 
 import json
@@ -35,7 +51,7 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
-from app import grounding, llm, router
+from app import grounding, guards, llm, router
 from app.config import PRICES_USD_PER_MTOK, settings
 from app.guards import neutralize_chunk
 from app.retrieval import ScoredChunk
@@ -137,6 +153,7 @@ class _Turn:
     top_score: float = 0.0
     escalated: bool = False
     escalation_reason: str | None = None
+    guardrails: list[str] = field(default_factory=list)
 
 
 def extract_device_ids(message: str) -> list[str]:
@@ -196,12 +213,25 @@ class Pipeline:
     def run(self, request: ChatRequest) -> ChatResponse:
         turn = _Turn(trace_id=uuid.uuid4().hex, started=time.perf_counter())
 
+        # Input guard FIRST (architecture §2 step 2): the length bound and the
+        # hard-block class both raise here, before retrieval and before any
+        # model call, so abusive input costs one regex pass and nothing else.
+        turn.guardrails += guards.scan_user_input(request.message)
+
         retrieved = self.retriever.retrieve(request.message)
         turn.top_score = retrieved[0].score if retrieved else 0.0
 
         # Refusal floor: nothing relevant enough → refuse without a model call.
         if turn.top_score < settings.refuse_floor:
             return self._respond(turn, "refused", REFUSAL_TEXT, [], [], None)
+
+        # Content guard: flag poisoned chunks for telemetry, then send them
+        # anyway — as delimited data. Flagging changes no control flow below.
+        turn.guardrails += guards.scan_chunk_text(retrieved)
+        if any(len(c.text) > settings.max_chunk_chars for c in retrieved):
+            turn.guardrails.append(
+                guards.record_event("retrieval_truncated", limit=settings.max_chunk_chars)
+            )
 
         prompt = llm.build_user_prompt(
             request.message, [neutralize_chunk(c) for c in retrieved]
@@ -412,5 +442,5 @@ class Pipeline:
                 tools_used=_ordered_unique([c.name for c in tool_calls]),
                 source_ids=_ordered_unique([c.chunk_id for c in citations]),
             ),
-            guardrails=[],  # injection scan lands in M6
+            guardrails=_ordered_unique(turn.guardrails),
         )
