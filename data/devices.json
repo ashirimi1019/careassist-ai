@@ -1,0 +1,122 @@
+[
+  {
+    "device_id": "DEV-1001",
+    "model": "X200 High-Speed Handpiece",
+    "serial": "SN-X200-77012",
+    "clinic_id": "CL-01",
+    "purchase_date": "2024-06-15",
+    "install_date": "2024-06-20",
+    "warranty_plan": "standard",
+    "firmware": "2.4.1"
+  },
+  {
+    "device_id": "DEV-1002",
+    "model": "AutoClave Pro 300",
+    "serial": "SN-ACP-30455",
+    "clinic_id": "CL-01",
+    "purchase_date": "2023-02-10",
+    "install_date": "2023-02-18",
+    "warranty_plan": "standard",
+    "firmware": "1.9.0"
+  },
+  {
+    "device_id": "DEV-1003",
+    "model": "LumenCure LED Curing Light",
+    "serial": "SN-LC-88231",
+    "clinic_id": "CL-02",
+    "purchase_date": "2025-01-05",
+    "install_date": "2025-01-05",
+    "warranty_plan": "standard",
+    "firmware": "3.1.2"
+  },
+  {
+    "device_id": "DEV-1004",
+    "model": "ScanArc IO Intraoral Scanner",
+    "serial": "SN-SA-10992",
+    "clinic_id": "CL-02",
+    "purchase_date": "2023-09-30",
+    "install_date": "2023-10-06",
+    "warranty_plan": "extended",
+    "firmware": "5.0.4"
+  },
+  {
+    "device_id": "DEV-1005",
+    "model": "AirFlow Compressor D40",
+    "serial": "SN-AF-55120",
+    "clinic_id": "CL-03",
+    "purchase_date": "2022-11-01",
+    "install_date": "2022-11-12",
+    "warranty_plan": "standard",
+    "firmware": "1.2.0"
+  },
+  {
+    "device_id": "DEV-1006",
+    "model": "RayView Digital X-Ray Sensor",
+    "serial": "SN-RV-20871",
+    "clinic_id": "CL-03",
+    "purchase_date": "2024-12-31",
+    "install_date": "2025-01-08",
+    "warranty_plan": "standard",
+    "firmware": "4.2.0"
+  },
+  {
+    "device_id": "DEV-1007",
+    "model": "ComfortLine Patient Chair C5",
+    "serial": "SN-CLC-61044",
+    "clinic_id": "CL-04",
+    "purchase_date": "2024-02-29",
+    "install_date": "2024-03-11",
+    "warranty_plan": "extended",
+    "firmware": "2.0.0"
+  },
+  {
+    "device_id": "DEV-1008",
+    "model": "SonicScale Ultrasonic Scaler",
+    "serial": "SN-SS-43310",
+    "clinic_id": "CL-04",
+    "purchase_date": "2023-07-22",
+    "install_date": "2023-07-29",
+    "warranty_plan": "as_is",
+    "firmware": "1.5.3"
+  },
+  {
+    "device_id": "DEV-1009",
+    "model": "MillMate CAD/CAM Milling Unit",
+    "serial": "SN-MM-90287",
+    "clinic_id": "CL-05",
+    "purchase_date": "2024-04-18",
+    "install_date": "2024-05-02",
+    "warranty_plan": "extended",
+    "firmware": "6.3.1"
+  },
+  {
+    "device_id": "DEV-1010",
+    "model": "VacuMax Suction Pump S2",
+    "serial": "SN-VM-31555",
+    "clinic_id": "CL-05",
+    "purchase_date": "2022-05-09",
+    "install_date": "2022-05-16",
+    "warranty_plan": "as_is",
+    "firmware": "1.0.7"
+  },
+  {
+    "device_id": "DEV-1042",
+    "model": "X200 High-Speed Handpiece",
+    "serial": "SN-X200-77105",
+    "clinic_id": "CL-06",
+    "purchase_date": "2025-01-10",
+    "install_date": "2025-01-14",
+    "warranty_plan": "standard",
+    "firmware": "2.4.1"
+  },
+  {
+    "device_id": "DEV-1012",
+    "model": "SterilSeal Pouch Sealer",
+    "serial": "SN-SP-12930",
+    "clinic_id": "CL-06",
+    "purchase_date": "2024-08-07",
+    "install_date": "2024-08-09",
+    "warranty_plan": "standard",
+    "firmware": "1.1.4"
+  }
+]
