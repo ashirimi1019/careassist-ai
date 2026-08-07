@@ -14,6 +14,7 @@ Do these before the practice run, and again before the live attempt. None of the
 2. **Verify current per-MTok prices** for `claude-haiku-4-5` and `claude-sonnet-5` for the `config.py` price table. As of the last check: Haiku 4.5 at $1.00 / $5.00; Sonnet 5 at $3.00 / $15.00 with introductory $2.00 / $10.00 through 2026-08-31.
 3. **Confirm `fastapi`, `pydantic`, and `anthropic` install cleanly** via `uv` on the target Python. Do it once, cold, and time it.
 4. **Pre-write the 8–10 KB markdown docs.** Corpus authoring is the single most compressible task and it burns clock at exactly the wrong moment.
+5. **Run the live-provider check.** The M3 answer pipeline was verified against deterministic fakes and the offline test suite; no live model call has been exercised yet (no API key existed on the practice machine). Before the interview: set `ANTHROPIC_API_KEY` plus one embedding key, boot the server, and run one grounded query, one out-of-corpus refusal, and one citation-tampering probe against the live models. This is a pre-interview check, not a blocker for continuing development — the offline suite covers the same paths.
 
 ---
 
