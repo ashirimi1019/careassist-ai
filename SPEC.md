@@ -80,15 +80,27 @@ Token rejection cases, each returning **403 with zero writes**:
 
 ### 3.4 Escalation is a pure function
 
+Escalation fires only on application-observable signals, checked in this order:
+
 ```python
-def decide(retrieval_top_score, draft_confidence, repair_failed) -> Decision:
-    if retrieval_top_score < ESCALATE_FLOOR:  return escalate('weak_retrieval')
-    if draft_confidence < 0.6:                return escalate('low_self_confidence')
-    if repair_failed:                         return escalate('schema_violation')
+def decide(retrieval_top_score, validation_failed, grounding_failed,
+           missing_required_info, provider_failed, already_escalated) -> Decision:
+    if already_escalated:                    return ship()  # hard bound: never twice
+    if provider_failed and fallback_allowed: return escalate('provider_failure')
+    if validation_failed:                    return escalate('schema_violation')
+    if grounding_failed:                     return escalate('grounding_failure')
+    if retrieval_top_score < ESCALATE_FLOOR: return escalate('weak_retrieval')
+    if missing_required_info and allowed:    return escalate('missing_required_info')
     return ship()
 ```
 
-All four branches unit-tested. Maximum one escalation per request.
+The five allowed escalation reasons are `provider_failure`, `schema_violation`,
+`grounding_failure`, `weak_retrieval`, and `missing_required_info` — nothing
+else. **`AssistantDraft.confidence` is telemetry only and never affects
+routing**: it is not an input to `decide()`, so the model cannot request (or
+suppress) the stronger tier.
+
+All branches unit-tested. Maximum one escalation per request.
 
 `REFUSE_FLOOR = 0.40` and `ESCALATE_FLOOR = 0.55` are **placeholders**. Cosine similarity over these embedding models typically puts relevant hits at 0.55–0.80 and irrelevant ones at 0.15–0.35. Calibrate empirically by dumping the score distribution across the eval set, then set the thresholds from that distribution.
 

@@ -86,14 +86,24 @@ Append-only, written by Python only. No LLM text is ever authored into a receipt
 
 ## 4. Escalation and cost control
 
-`router.decide()` is a pure function with four branches, all unit-tested:
+`router.decide()` is a pure function, every branch unit-tested. It escalates
+only on application-observable signals, checked in this order:
 
 ```python
-if retrieval_top_score < ESCALATE_FLOOR:   escalate('weak_retrieval')
-elif draft.confidence < 0.6:               escalate('low_self_confidence')
-elif repair_attempt_failed:                escalate('schema_violation')
-else:                                      ship(draft)
+if already_escalated:                       ship()  # hard bound: never twice
+elif provider_failed and fallback_allowed:  escalate('provider_failure')
+elif validation_failed:                     escalate('schema_violation')
+elif grounding_failed:                      escalate('grounding_failure')
+elif retrieval_top_score < ESCALATE_FLOOR:  escalate('weak_retrieval')
+elif missing_required_info and allowed:     escalate('missing_required_info')
+else:                                       ship(draft)
 ```
+
+Those five reasons — `provider_failure`, `schema_violation`,
+`grounding_failure`, `weak_retrieval`, `missing_required_info` — are the
+complete set. **`AssistantDraft.confidence` is telemetry only and never
+affects routing**: it is not an input to `decide()`, so no model self-report
+can trigger or suppress an escalation.
 
 **Thresholds are placeholders to be calibrated, not tuned constants.** `REFUSE_FLOOR = 0.40` and `ESCALATE_FLOOR = 0.55` are starting points. Cosine similarity distributes differently from BM25: relevant hits typically land 0.55–0.80 and irrelevant ones 0.15–0.35 for these embedding models. Dump the score distribution across the eval set and set the thresholds from it. "I set a placeholder and calibrated it against the eval set" is a strictly better answer than any number recalled from memory.
 
