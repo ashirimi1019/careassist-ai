@@ -41,6 +41,8 @@ class Settings(BaseSettings):
 
     max_model_calls_per_request: int = Field(default=3, ge=1)
 
+    retrieval_top_k: int = Field(default=5, ge=1)
+
     # Signs approval tokens server-side; the model never sees this value.
     # Defaults to a per-process random secret so a dev boot never runs with a
     # known key; set CAREASSIST_HMAC_SECRET to keep tokens valid across restarts.
