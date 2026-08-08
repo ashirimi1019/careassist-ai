@@ -8,8 +8,10 @@ is structural, not a convention.
 """
 
 from functools import lru_cache
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 
 from app import audit
 from app.config import settings  # importing also makes invalid config fail at boot
@@ -29,6 +31,19 @@ from app.tools.devices import get_device
 from app.tools.tickets import ApprovalError, execute
 
 app = FastAPI(title="CareAssist AI")
+
+INDEX_HTML = Path(__file__).resolve().parents[1] / "static" / "index.html"
+
+
+@app.get("/", response_class=FileResponse)
+def index() -> FileResponse:
+    """The demo UI: one static file, no build step, no framework.
+
+    Served with FileResponse rather than a StaticFiles mount at "/" so the
+    mount cannot shadow /docs, /openapi.json, or any API route. The page holds
+    no configuration: it discovers everything it displays from /chat responses.
+    """
+    return FileResponse(INDEX_HTML, media_type="text/html")
 
 
 @lru_cache(maxsize=1)

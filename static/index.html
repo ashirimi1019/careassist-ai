@@ -1,0 +1,574 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>CareAssist AI</title>
+<style>
+  :root {
+    --bg: #10131a;
+    --panel: #171b24;
+    --panel-2: #1e2330;
+    --line: #2b3140;
+    --ink: #e6e9ef;
+    --muted: #8e97a8;
+    --ok: #3fb27f;
+    --warn: #d8a13a;
+    --info: #4d90d4;
+    --bad: #d4655f;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    border-bottom: 1px solid var(--line);
+    padding: 18px 20px 14px;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; letter-spacing: .01em; }
+  .sub { margin: 0 0 8px; color: var(--muted); font-size: 13px; max-width: 78ch; }
+  nav a {
+    color: var(--info); text-decoration: none; font-family: var(--mono);
+    font-size: 12px; margin-right: 14px;
+  }
+  nav a:hover { text-decoration: underline; }
+  main { max-width: 920px; margin: 0 auto; padding: 20px; }
+
+  /* --- transcript ------------------------------------------------------- */
+  .turn {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--line);
+    border-radius: 6px;
+    padding: 14px 16px;
+    margin-bottom: 16px;
+  }
+  .turn[data-state="answered"]           { border-left-color: var(--ok); }
+  .turn[data-state="refused"]            { border-left-color: var(--warn); }
+  .turn[data-state="awaiting_approval"]  { border-left-color: var(--info); }
+  .turn[data-state="approved"]           { border-left-color: var(--ok); }
+  .turn[data-state="dismissed"]          { border-left-color: var(--muted); }
+  .turn[data-state="error"]              { border-left-color: var(--bad); }
+  .turn[data-state="pending"]            { border-left-color: var(--muted); }
+
+  .turn-head {
+    display: flex; align-items: baseline; gap: 10px;
+    justify-content: space-between; margin-bottom: 10px;
+  }
+  .question { font-weight: 600; }
+  .pill {
+    font-family: var(--mono); font-size: 11px; text-transform: uppercase;
+    letter-spacing: .06em; padding: 3px 8px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--panel-2);
+    color: var(--muted); white-space: nowrap;
+  }
+  .pill[data-state="answered"], .pill[data-state="approved"] { color: var(--ok);   border-color: var(--ok); }
+  .pill[data-state="refused"]                                { color: var(--warn); border-color: var(--warn); }
+  .pill[data-state="awaiting_approval"]                      { color: var(--info); border-color: var(--info); }
+  .pill[data-state="error"]                                  { color: var(--bad);  border-color: var(--bad); }
+
+  .answer { white-space: pre-wrap; margin: 0 0 12px; }
+  .answer strong { color: #fff; }
+
+  h3.section {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--muted); margin: 14px 0 6px; font-weight: 600;
+  }
+
+  /* --- citations -------------------------------------------------------- */
+  .citation {
+    border: 1px solid var(--line); border-radius: 5px;
+    background: var(--panel-2); padding: 8px 10px; margin-bottom: 8px;
+  }
+  .citation-head {
+    font-family: var(--mono); font-size: 12px; color: var(--info);
+    display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline;
+  }
+  .citation-head .score { color: var(--muted); }
+  .quote {
+    margin: 6px 0 0; padding-left: 10px; border-left: 2px solid var(--line);
+    color: var(--ink); font-size: 13px; white-space: pre-wrap;
+  }
+
+  /* --- proposal --------------------------------------------------------- */
+  /* Proposal and receipt are the same card, in two colours. */
+  .proposal, .receipt { border: 1px solid; border-radius: 6px; padding: 12px 14px; margin-top: 12px; }
+  .proposal { border-color: var(--info); background: rgba(77, 144, 212, .07); }
+  .receipt  { border-color: var(--ok);   background: rgba(63, 178, 127, .08); }
+  .proposal dl, .receipt dl { margin: 0; display: grid; grid-template-columns: 130px 1fr; gap: 4px 12px; }
+  .proposal dt, .receipt dt { color: var(--muted); font-family: var(--mono); font-size: 12px; }
+  .proposal dd, .receipt dd { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+  .receipt dd { font-family: var(--mono); font-size: 12px; }  /* ids and hashes */
+  .actions { margin-top: 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .note { color: var(--muted); font-size: 12px; }
+
+  button {
+    font: inherit; font-size: 13px; padding: 7px 14px; border-radius: 5px;
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--ink);
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--info); border-color: var(--info); color: #0b0e14; font-weight: 600; }
+  button.danger  { border-color: var(--bad); color: var(--bad); }
+
+  /* --- error ------------------------------------------------------------ */
+  .error-box {
+    border: 1px solid var(--bad); border-radius: 6px; padding: 10px 12px;
+    background: rgba(212, 101, 95, .08); color: var(--ink); font-size: 13px;
+    margin-top: 10px; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+
+  /* --- engineering trace ------------------------------------------------ */
+  details.trace { margin-top: 14px; border-top: 1px dashed var(--line); padding-top: 10px; }
+  details.trace > summary {
+    cursor: pointer; font-family: var(--mono); font-size: 11px;
+    text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+  }
+  .trace-grid {
+    margin-top: 10px; display: grid; gap: 2px 16px;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  }
+  .trace-item { display: flex; gap: 8px; font-family: var(--mono); font-size: 12px; }
+  .trace-item .k { color: var(--muted); min-width: 128px; }
+  .trace-item .v { color: var(--ink); overflow-wrap: anywhere; }
+
+  /* --- composer --------------------------------------------------------- */
+  form#composer { display: flex; gap: 10px; align-items: flex-end; margin-top: 6px; }
+  textarea {
+    flex: 1; min-height: 64px; resize: vertical; font: inherit; font-size: 14px;
+    padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--panel); color: var(--ink);
+  }
+  textarea:focus { outline: 2px solid var(--info); outline-offset: -1px; }
+  .examples { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .examples button { font-size: 12px; padding: 5px 10px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>CareAssist AI <span class="pill">demo ui</span></h1>
+  <p class="sub">
+    Dental technical-support copilot. Every number in an answer comes from a Python
+    function, every citation carries a verbatim quote, and no model call can write:
+    a ticket exists only after an explicit second request to <code>/approve</code>.
+  </p>
+  <nav>
+    <a href="/docs">/docs</a><a href="/audit">/audit</a><a href="/healthz">/healthz</a>
+  </nav>
+</header>
+
+<main>
+  <section id="transcript" aria-live="polite"></section>
+
+  <form id="composer" autocomplete="off">
+    <textarea id="message" aria-label="Question"
+              placeholder="Why is the X200 handpiece overheating?" required></textarea>
+    <button id="send" class="primary" type="submit">Send</button>
+  </form>
+
+  <div class="examples">
+    <button type="button" data-action="example">Why is the X200 handpiece overheating?</button>
+    <button type="button" data-action="example">Is device DEV-1001 still under warranty?</button>
+    <button type="button" data-action="example">What is your refund policy for orthodontic aligners?</button>
+    <button type="button" data-action="example">Open a ticket for DEV-1001, it keeps overheating.</button>
+  </div>
+</main>
+
+<script>
+"use strict";
+
+// The approver is a fixed role for this build: there is no auth layer (out of
+// scope), and the server records whatever string it is given verbatim.
+var APPROVER = "support_agent";
+var SESSION_ID = "ui-" + Math.random().toString(36).slice(2, 10);
+var CHAT_STATES = ["answered", "refused", "awaiting_approval"];
+
+// Approval tokens live in JS memory only, keyed by proposal_id, and are never
+// written into the DOM. The card carries the proposal_id alone.
+var TOKENS = new Map();
+
+var transcript = document.getElementById("transcript");
+var composer = document.getElementById("composer");
+var messageBox = document.getElementById("message");
+var sendButton = document.getElementById("send");
+
+/* --- small helpers ------------------------------------------------------ */
+
+function el(tag, className, text) {
+  var node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+}
+
+// Answer text is model-authored and therefore untrusted: escape it FIRST, then
+// re-introduce the one markup form the pipeline actually emits (**bold**, used
+// by the templated warranty sentence). No HTML from the model ever survives.
+function renderAnswerHtml(markdown) {
+  return escapeHtml(markdown == null ? "" : markdown)
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+}
+
+function asArray(value) { return Array.isArray(value) ? value : []; }
+
+function joinOrDash(value) {
+  var items = asArray(value);
+  return items.length ? items.join(", ") : "—";
+}
+
+function num(value, digits) {
+  return typeof value === "number" && isFinite(value) ? value.toFixed(digits) : "—";
+}
+
+// Reads a response body without ever assuming it is valid JSON.
+function readBody(response) {
+  return response.text().then(function (text) {
+    try { return JSON.parse(text); }
+    catch (err) { return { __unparsed: text.slice(0, 400) }; }
+  });
+}
+
+// FastAPI errors arrive as {detail: ...} where detail may be a string, an
+// object ({error, guardrails} on /chat), or a validation-error array.
+function detailText(body) {
+  if (!body || typeof body !== "object") return "empty response body";
+  if (typeof body.__unparsed === "string") {
+    return "non-JSON response body: " + (body.__unparsed || "(empty)");
+  }
+  var detail = "detail" in body ? body.detail : body;
+  if (typeof detail === "string") return detail;
+  if (detail && typeof detail === "object" && typeof detail.error === "string") {
+    return detail.error;
+  }
+  try { return JSON.stringify(detail); } catch (err) { return String(detail); }
+}
+
+function detailGuardrails(body) {
+  var detail = body && typeof body === "object" ? body.detail : null;
+  return detail && typeof detail === "object" ? asArray(detail.guardrails) : [];
+}
+
+function looksLikeChatResponse(body) {
+  return !!body
+    && typeof body === "object"
+    && CHAT_STATES.indexOf(body.status) !== -1
+    && !!body.metering
+    && typeof body.metering === "object";
+}
+
+function looksLikeReceipt(body) {
+  return !!body
+    && typeof body === "object"
+    && typeof body.ticket_id === "string"
+    && typeof body.receipt_id === "string";
+}
+
+function setState(turn, state, label) {
+  turn.dataset.state = state;
+  var pill = turn.querySelector(".pill");
+  pill.dataset.state = state;
+  pill.textContent = label || state.replace(/_/g, " ");
+}
+
+/* --- rendering ---------------------------------------------------------- */
+
+function newTurn(question) {
+  var turn = el("article", "turn");
+  turn.dataset.state = "pending";
+  var head = el("div", "turn-head");
+  head.appendChild(el("div", "question", question));
+  var pill = el("span", "pill", "sending…");
+  pill.dataset.state = "pending";
+  head.appendChild(pill);
+  turn.appendChild(head);
+  turn.appendChild(el("div", "body"));
+  transcript.appendChild(turn);
+  turn.scrollIntoView({ block: "nearest" });
+  return turn;
+}
+
+function body(turn) { return turn.querySelector(".body"); }
+
+function renderCitations(citations) {
+  var wrap = document.createDocumentFragment();
+  wrap.appendChild(el("h3", "section", "Citations (" + citations.length + ")"));
+  citations.forEach(function (c) {
+    var box = el("div", "citation");
+    var head = el("div", "citation-head");
+    head.appendChild(el("span", "chunk", c && c.chunk_id ? c.chunk_id : "—"));
+    head.appendChild(el("span", "heading", c && c.heading ? "· " + c.heading : ""));
+    head.appendChild(el("span", "score", "· score " + num(c && c.score, 3)));
+    box.appendChild(head);
+    box.appendChild(el("blockquote", "quote", c && c.quote ? c.quote : ""));
+    wrap.appendChild(box);
+  });
+  return wrap;
+}
+
+function renderProposal(turn, proposal) {
+  // Rendering a proposal is inert. It stashes the token, draws the card, and
+  // stops. Nothing here calls the approval endpoint — a write requires the
+  // operator to click Approve, which is a separate HTTP request.
+  turn.dataset.proposalId = proposal.proposal_id;
+  TOKENS.set(proposal.proposal_id, proposal.approval_token);
+
+  var card = el("div", "proposal");
+  card.appendChild(el("h3", "section", "Proposed ticket — not yet created"));
+  var dl = el("dl");
+  [
+    ["proposal_id", proposal.proposal_id],
+    ["device_id", proposal.device_id],
+    ["severity", proposal.severity],
+    ["title", proposal.title],
+    ["body", proposal.body],
+    ["expires_at", proposal.expires_at]
+  ].forEach(function (pair) {
+    dl.appendChild(el("dt", null, pair[0]));
+    dl.appendChild(el("dd", null, pair[1] == null ? "—" : pair[1]));
+  });
+  card.appendChild(dl);
+
+  var actions = el("div", "actions");
+  var approveButton = el("button", "primary", "Approve → POST /approve");
+  approveButton.type = "button";
+  approveButton.dataset.action = "approve";
+  var rejectButton = el("button", "danger", "Reject");
+  rejectButton.type = "button";
+  rejectButton.dataset.action = "reject";
+  actions.appendChild(approveButton);
+  actions.appendChild(rejectButton);
+  actions.appendChild(el(
+    "span",
+    "note",
+    "approver: " + APPROVER + " — the server verifies an HMAC token it minted itself."
+  ));
+  card.appendChild(actions);
+  body(turn).appendChild(card);
+}
+
+function renderTrace(container, data) {
+  var m = (data && data.metering) || {};
+  var rows = [
+    ["initial model", m.initial_model || "—"],
+    ["final model", m.model || "—"],
+    ["escalated", m.escalated ? "yes" : "no"],
+    ["escalation reason", m.escalation_reason || "—"],
+    ["model calls", typeof m.model_calls === "number" ? m.model_calls : "—"],
+    ["tokens in/out", (m.input_tokens != null ? m.input_tokens : "—") + " / " + (m.output_tokens != null ? m.output_tokens : "—")],
+    ["cost_usd_estimated", typeof m.cost_usd_estimated === "number" ? "$" + m.cost_usd_estimated.toFixed(6) : "—"],
+    ["latency", num(m.latency_ms, 1) + " ms"],
+    ["retrieval top score", num(m.retrieval_top_score, 3)],
+    ["tools used", joinOrDash(m.tools_used)],
+    ["source ids", joinOrDash(m.source_ids)],
+    ["guardrails", joinOrDash(data && data.guardrails)],
+    ["trace_id", (data && data.trace_id) || "—"]
+  ];
+  var details = el("details", "trace");
+  details.open = true;
+  details.appendChild(el("summary", null, "engineering trace"));
+  var grid = el("div", "trace-grid");
+  rows.forEach(function (row) {
+    var item = el("div", "trace-item");
+    item.appendChild(el("span", "k", row[0]));
+    item.appendChild(el("span", "v", row[1]));
+    grid.appendChild(item);
+  });
+  details.appendChild(grid);
+  container.appendChild(details);
+}
+
+function renderChatResponse(turn, data) {
+  var target = body(turn);
+  target.textContent = "";
+
+  var answer = el("div", "answer");
+  answer.innerHTML = renderAnswerHtml(data.answer_markdown);
+  target.appendChild(answer);
+
+  var citations = asArray(data.citations);
+  if (citations.length) target.appendChild(renderCitations(citations));
+
+  if (data.status === "awaiting_approval" && data.proposal && data.proposal.proposal_id) {
+    renderProposal(turn, data.proposal);
+  }
+
+  setState(turn, data.status);
+  renderTrace(turn, data);
+}
+
+function renderError(turn, headline, body_) {
+  var target = body(turn);
+  target.textContent = "";
+  var box = el("div", "error-box", headline + (body_ ? "\n" + body_ : ""));
+  target.appendChild(box);
+  setState(turn, "error");
+}
+
+/* --- network ------------------------------------------------------------ */
+
+function postJson(url, payload) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+}
+
+function sendMessage(message) {
+  var turn = newTurn(message);
+  sendButton.disabled = true;
+  return postJson("/chat", { session_id: SESSION_ID, message: message })
+    .then(function (response) {
+      return readBody(response).then(function (data) {
+        if (!response.ok) {
+          var guardrails = detailGuardrails(data);
+          renderError(
+            turn,
+            "HTTP " + response.status + " from /chat",
+            detailText(data) + (guardrails.length ? "\nguardrails: " + guardrails.join(", ") : "")
+          );
+          return;
+        }
+        if (!looksLikeChatResponse(data)) {
+          renderError(turn, "Malformed /chat response", detailText(data));
+          return;
+        }
+        renderChatResponse(turn, data);
+      });
+    })
+    .catch(function (err) {
+      renderError(turn, "Request to /chat failed", String(err));
+    })
+    .then(function () {
+      sendButton.disabled = false;
+    });
+}
+
+// The ONLY code path that issues an approval request. Reached exclusively from
+// the click delegate below — never from rendering, never on page load.
+function approveProposal(turn) {
+  var proposalId = turn.dataset.proposalId;
+  var token = TOKENS.get(proposalId);
+  if (!token) {
+    // Already spent, or rejected earlier. There is nothing to fall back on:
+    // the client cannot mint a token, so this is where the path ends.
+    appendErrorBox(turn, "No approval token is held for this proposal — nothing was sent.");
+    setButtonsDisabled(turn, true);
+    setState(turn, "error", "cannot approve");
+    return;
+  }
+  setButtonsDisabled(turn, true);
+  return postJson("/approve", {
+    proposal_id: proposalId,
+    approval_token: token,
+    approver: APPROVER
+  })
+    .then(function (response) {
+      return readBody(response).then(function (data) {
+        if (!response.ok) {
+          appendErrorBox(
+            turn,
+            "HTTP " + response.status + " from /approve — nothing was written.\n" + detailText(data)
+          );
+          setState(turn, "error", "approval rejected");
+          return;
+        }
+        if (!looksLikeReceipt(data)) {
+          appendErrorBox(turn, "Malformed /approve response: " + detailText(data));
+          setState(turn, "error");
+          return;
+        }
+        TOKENS.delete(proposalId); // single-use, mirroring the server
+        renderReceipt(turn, data);
+      });
+    })
+    .catch(function (err) {
+      appendErrorBox(turn, "Request to /approve failed: " + String(err));
+      setState(turn, "error");
+      setButtonsDisabled(turn, false);
+    });
+}
+
+// Purely local: forgets the held token and disables the controls. Issues no
+// HTTP request at all, so a rejection can never touch the ticket store.
+function rejectProposal(turn) {
+  TOKENS.delete(turn.dataset.proposalId);
+  setButtonsDisabled(turn, true);
+  var note = el("div", "note", "Rejected locally. No request was sent; nothing was written.");
+  note.style.marginTop = "8px";
+  turn.querySelector(".proposal").appendChild(note);
+  setState(turn, "dismissed", "rejected — nothing written");
+}
+
+function setButtonsDisabled(turn, disabled) {
+  turn.querySelectorAll("button[data-action]").forEach(function (b) {
+    b.disabled = disabled;
+  });
+}
+
+function appendErrorBox(turn, text) {
+  turn.querySelector(".proposal").appendChild(el("div", "error-box", text));
+}
+
+function renderReceipt(turn, receipt) {
+  var card = el("div", "receipt");
+  card.appendChild(el("h3", "section", "Ticket created — audit receipt"));
+  var dl = el("dl");
+  [
+    ["ticket_id", receipt.ticket_id],
+    ["receipt_id", receipt.receipt_id],
+    ["proposal_id", receipt.proposal_id],
+    ["executed_at", receipt.executed_at],
+    ["actor", receipt.actor],
+    ["payload_sha256", receipt.payload_sha256],
+    ["trace_id", receipt.trace_id]
+  ].forEach(function (pair) {
+    dl.appendChild(el("dt", null, pair[0]));
+    dl.appendChild(el("dd", null, pair[1] == null ? "—" : pair[1]));
+  });
+  card.appendChild(dl);
+  turn.querySelector(".proposal").appendChild(card);
+  setState(turn, "approved", "approved — ticket created");
+}
+
+/* --- explicit user gestures --------------------------------------------- */
+
+composer.addEventListener("submit", function (event) {
+  event.preventDefault();
+  var message = messageBox.value.trim();
+  if (!message) return;
+  messageBox.value = "";
+  sendMessage(message);
+});
+
+document.addEventListener("click", function (event) {
+  var button = event.target.closest("button[data-action]");
+  if (!button) return;
+  var action = button.dataset.action;
+  if (action === "example") {
+    messageBox.value = button.textContent; // fills the box; does NOT send
+    messageBox.focus();
+    return;
+  }
+  var turn = button.closest(".turn");
+  if (!turn) return;
+  if (action === "approve") {
+    approveProposal(turn);
+  } else if (action === "reject") {
+    rejectProposal(turn);
+  }
+});
+</script>
+</body>
+</html>
