@@ -13,6 +13,7 @@ escalation instance constructed with disable_thinking=True per the
 model-configuration notes.
 """
 
+import os
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -67,8 +68,9 @@ ASSISTANT_DRAFT_SCHEMA: dict[str, Any] = {
         "confidence": {
             "type": "number",
             "description": (
-                "Self-assessed confidence in the answer, 0.0 to 1.0. An input "
-                "to routing, never a decision."
+                "Self-assessed confidence in the answer, 0.0 to 1.0. Telemetry "
+                "only: it is not an input to routing and cannot change which "
+                "model handles the request."
             ),
         },
         "needs_ticket": {
@@ -148,6 +150,17 @@ class ProviderError(RuntimeError):
     """
 
 
+class CredentialsMissing(RuntimeError):
+    """No model credential in the environment. Raised at construction.
+
+    Deliberately NOT a ProviderError: a provider failure is a runtime event
+    the pipeline absorbs by escalating, and routing a missing key down that
+    path would disguise a misconfiguration as a model refusal. This surfaces
+    at pipeline construction instead, where /chat turns it into a 503 that
+    names the variable — the symmetric treatment to a missing embedding key.
+    """
+
+
 @dataclass(frozen=True)
 class LLMResult:
     text: str
@@ -180,6 +193,16 @@ class AnthropicLLM:
         disable_thinking: bool = False,
     ) -> None:
         self.model = model or settings.cheap_model
+        # The SDK constructs happily with api_key=None and only fails when the
+        # request is built, as a bare AnthropicError that is not an APIError —
+        # so it would escape the adapter's translation below and surface as a
+        # 500. Check once, here, and fail with something an operator can act on.
+        if client is None and not os.environ.get("ANTHROPIC_API_KEY"):
+            raise CredentialsMissing(
+                "ANTHROPIC_API_KEY is not set, so POST /chat cannot draft an "
+                "answer. Set it as a real environment variable — the .env file "
+                "feeds CAREASSIST_* settings only, not provider credentials."
+            )
         self._client = client or anthropic.Anthropic()
         self._disable_thinking = disable_thinking
 

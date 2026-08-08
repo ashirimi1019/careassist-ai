@@ -11,7 +11,7 @@ import pytest
 
 from app.config import settings
 from app.llm import ASSISTANT_DRAFT_SCHEMA, LLMResult, SYSTEM_PROMPT
-from app.pipeline import M3_MAX_MODEL_CALLS, Pipeline, REFUSAL_TEXT
+from app.pipeline import MAX_CALLS_BEFORE_ESCALATION, Pipeline, REFUSAL_TEXT
 from app.retrieval import ScoredChunk
 
 CHUNK_TEXT = (
@@ -140,14 +140,14 @@ def test_fabricated_source_id_twice_refuses():
     bad = good_draft_json(citation="fabricated#7::Lubricate with one spray of approved turbine oil")
     response, fake = run([make_chunk()], [bad, bad])
     assert response.status == "refused"
-    assert len(fake.calls) == M3_MAX_MODEL_CALLS  # budget respected: no third call
+    assert len(fake.calls) == MAX_CALLS_BEFORE_ESCALATION  # budget respected: no third call
 
 
 def test_invalid_json_twice_fails_safely():
     response, fake = run([make_chunk()], ["not json at all", "{\"still\": \"wrong\"}"])
     assert response.status == "refused"
     assert response.answer_markdown == REFUSAL_TEXT
-    assert len(fake.calls) == M3_MAX_MODEL_CALLS
+    assert len(fake.calls) == MAX_CALLS_BEFORE_ESCALATION
     assert "failed schema validation" in fake.calls[1]["user"]
 
 

@@ -17,7 +17,7 @@ from app import audit
 from app.config import settings  # importing also makes invalid config fail at boot
 from app.embeddings import EmbeddingProviderUnavailable, select_provider
 from app.guards import InputRejected, InputTooLarge, check_admissible
-from app.llm import AnthropicLLM
+from app.llm import AnthropicLLM, CredentialsMissing
 from app.pipeline import Pipeline
 from app.retrieval import Retriever
 from app.schemas import (
@@ -48,13 +48,20 @@ def index() -> FileResponse:
 
 @lru_cache(maxsize=1)
 def get_pipeline() -> Pipeline:
-    """Built lazily on first /chat so /healthz stays up without credentials."""
+    """Built lazily on first /chat so /healthz stays up without credentials.
+
+    Model clients first, deliberately: they are a pure credential check, while
+    building the retriever loads and may re-embed the corpus. A misconfigured
+    boot should fail on the cheap check, not after the expensive one.
+    """
+    cheap = AnthropicLLM(model=settings.cheap_model)
+    # claude-sonnet-5 runs adaptive thinking by default when `thinking` is
+    # omitted — disable it so escalation latency stays predictable.
+    strong = AnthropicLLM(model=settings.strong_model, disable_thinking=True)
     return Pipeline(
         retriever=Retriever(select_provider()),
-        llm_client=AnthropicLLM(model=settings.cheap_model),
-        # claude-sonnet-5 runs adaptive thinking by default when `thinking`
-        # is omitted — disable it so escalation latency stays predictable.
-        strong_llm_client=AnthropicLLM(model=settings.strong_model, disable_thinking=True),
+        llm_client=cheap,
+        strong_llm_client=strong,
     )
 
 
@@ -76,9 +83,15 @@ def chat(request: ChatRequest) -> ChatResponse:
             status_code=413 if isinstance(exc, InputTooLarge) else 403,
             detail={"error": exc.reason, "guardrails": exc.guardrails},
         ) from exc
+    # Missing or unimplemented providers are configuration, not request errors:
+    # 503 naming the variable, never a 500 traceback in front of a demo.
     try:
         pipeline = get_pipeline()
-    except (EmbeddingProviderUnavailable, NotImplementedError) as exc:
+    except (
+        EmbeddingProviderUnavailable,
+        CredentialsMissing,
+        NotImplementedError,
+    ) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return pipeline.run(request)
 

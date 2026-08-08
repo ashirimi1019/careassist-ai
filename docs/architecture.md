@@ -141,13 +141,17 @@ These bound the **untrusted-content contribution** to a prompt at `max_input_cha
 
 `Pipeline.run()` contains **no loop statement** — every ladder rung is written out explicitly, so the call count is a property of the source and not only of the counter. Its only iteration is comprehensions over the already-bounded retrieved set. `test_guards.py` asserts this on the AST.
 
+**What these bounds do not cover, stated so nobody has to discover it in the demo:** every bound above is *per request*. There is no rate limiting, no quota, and no auth (auth is excluded by the brief), so cost is bounded per request and unbounded per client — anyone who can reach `/chat` can spend money in a loop. The same gap makes `/approve` reachable by anyone holding a token, which is why the token is single-use, short-lived, and bound to the exact payload rather than being a bearer credential for the endpoint as a whole. Both are accepted limitations of a local demo, not oversights: a per-IP limiter is the first thing to add before this faces a network.
+
 ## 5. Retrieval design
 
-Embeddings plus cosine similarity. Anthropic ships no embeddings endpoint, so a provider-agnostic `Embedder` protocol sits behind `httpx` calls made directly — roughly 30 lines, no provider SDK. Primary is Voyage `voyage-3-lite`, fallback OpenAI `text-embedding-3-small`, selected by whichever API key exists. A deterministic seeded `HashEmbedder` exists for tests only and is never selected at runtime.
+Embeddings plus cosine similarity. Anthropic ships no embeddings endpoint, so a provider-agnostic `EmbeddingProvider` protocol sits behind `httpx` calls made directly — roughly 30 lines, no provider SDK. Selection is by whichever API key exists.
+
+**Only the OpenAI `text-embedding-3-small` client is implemented.** Voyage `voyage-3-lite` is the documented primary, and `select_provider()` still routes `VOYAGE_API_KEY` to it — but that branch raises `NotImplementedError` rather than running code no key was ever available to exercise. Failing loudly at the selection point beats shipping an untested network client that looks finished. A deterministic seeded `HashEmbedder` exists for tests and evals only and is never selected at runtime.
 
 **Pure-Python cosine, no numpy.** ~120 chunks × 1024 dims is roughly 123k float operations — single-digit milliseconds. Dropping numpy removes the only meaningful wheel-availability risk from a timed build, and "right-sized for the corpus" is a better answer than an unused dependency.
 
-Vectors are cached to `data/embeddings.json` keyed by the corpus SHA-256. A cache hit skips the network on second boot; a corpus change invalidates the cache automatically.
+Vectors are cached to `data/embeddings.json` keyed by the corpus SHA-256. A cache hit skips the network on second boot; a corpus change invalidates the cache automatically. The committed cache holds real `text-embedding-3-small` vectors for the current corpus — which is also a live-boot dependency worth knowing about: **editing any file under `data/kb/` invalidates it and makes the next boot re-embed the whole corpus against a live key.** Do not touch the corpus without one.
 
 **Where warranty rules live: both places, deliberately.** Rules are versioned config in `tools/warranty.py` (`RULE_VERSION`); the KB docs describe the same windows in prose. An eval asserts the two agree. This is the cheapest available demonstration that doc/code drift is a real failure mode and that we test for it.
 
@@ -191,10 +195,10 @@ Each is something an interviewer might expect. Each has a one-line justification
 
 ## 8. Open decisions
 
-| # | Question | Status | Default |
+| # | Question | Status | Resolution |
 |---|---|---|---|
-| A | Embedding provider — neither `VOYAGE_API_KEY` nor `OPENAI_API_KEY` may be set | **Blocking before retrieval work** | Provider-agnostic `Embedder` protocol; Voyage primary, OpenAI fallback, chosen by whichever key exists. `HashEmbedder` for tests only |
-| B | Who approves — end user in the same chat, or a separate support agent? | Non-blocking | Model an `approver` field with role `support_agent`. Demo returns the token to the same client; a code comment states that in production the proposal goes to a review queue and the token never reaches the requester |
-| C | Cost basis — hardcoded price table or API-reported? | Non-blocking | Hardcoded per-model `$/MTok` constants with `# verify at build time`. Report as `cost_usd_estimated` |
+| A | Embedding provider — neither `VOYAGE_API_KEY` nor `OPENAI_API_KEY` may be set | **Resolved** | OpenAI `text-embedding-3-small` implemented and used; the corpus was embedded against it and the vectors are committed to `data/embeddings.json`. The Voyage branch stays `NotImplementedError` until a key exists to test it |
+| B | Who approves — end user in the same chat, or a separate support agent? | Non-blocking, unchanged | Model an `approver` field with role `support_agent`. Demo returns the token to the same client; a code comment states that in production the proposal goes to a review queue and the token never reaches the requester |
+| C | Cost basis — hardcoded price table or API-reported? | Non-blocking, unchanged | Hardcoded per-model `$/MTok` constants with `# verify at build time`. Report as `cost_usd_estimated` |
 
-Ambiguity A is the one that stalls the build: `ANTHROPIC_API_KEY` plus one embedding key must both be present before retrieval work starts.
+**Still open, and the one to state plainly:** no live-provider run has ever happened. Every claim in this document about *pipeline behavior* is backed by the offline suites; no claim about *model output quality*, real token counts, real latency, or semantic retrieval calibration is backed by anything. `ANTHROPIC_API_KEY` plus `OPENAI_API_KEY` must both be set before the live demo, and the pre-interview check in `docs/implementation-plan.md` §1.5 is the step that closes this.

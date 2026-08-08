@@ -128,7 +128,8 @@
     }
   ],
   "gates_passed": true,
-  "git_commit": "eb3678d85a4283f909d5cb0209ff7bf7dd3495c8",
+  "git_commit": "02ae1950e8f36fa99fd8ea09b0185eeb507315f6",
+  "git_commit_note": "HEAD when the run executed; the commit storing this artifact is its child",
   "milestone": "M7",
   "overall": {
     "n": 22,

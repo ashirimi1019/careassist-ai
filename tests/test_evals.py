@@ -30,7 +30,7 @@ from app.tools import warranty
 from evals import fakes
 from evals.graders import GRADERS
 from evals.report import build_report
-from evals.runner import CASES_PATH, load_dataset, run_suite
+from evals.runner import load_dataset, run_suite
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

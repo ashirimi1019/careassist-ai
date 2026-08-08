@@ -63,7 +63,7 @@ class AssistantDraft(StrictModel):
     intent: str  # advisory only; never gates a tool
     answer_markdown: str
     citations: list[str]
-    confidence: float = Field(ge=0.0, le=1.0)  # escalation input, never a decision
+    confidence: float = Field(ge=0.0, le=1.0)  # telemetry only; not a router input
     needs_ticket: bool
     ticket_draft: TicketDraft | None = None
 

@@ -94,19 +94,20 @@ def payload_sha256(record: dict) -> str:
 _ENVELOPE_TAG_RE = re.compile(r"<\s*/?\s*document", re.IGNORECASE)
 
 
-def neutralize_chunk(chunk: Chunk, max_chars: int | None = None) -> str:
+def neutralize_chunk(chunk: Chunk) -> str:
     """Wrap one retrieved chunk as inert reference data.
 
     Any literal document-envelope markup inside the chunk body is defanged so
     a poisoned document cannot close its own envelope and smuggle text into
     the instruction region.
 
-    The body is also clamped to `max_chars` (M6): prompt size stays bounded by
-    configuration rather than by whatever a document happens to contain.
-    Truncation is safe for grounding because the model can only quote what it
-    was shown, and any such quote is still a substring of the full chunk.
+    The body is also clamped to `settings.max_chunk_chars` (M6): prompt size
+    stays bounded by configuration rather than by whatever a document happens
+    to contain. Truncation is safe for grounding because the model can only
+    quote what it was shown, and any such quote is still a substring of the
+    full chunk.
     """
-    limit = settings.max_chunk_chars if max_chars is None else max_chars
+    limit = settings.max_chunk_chars
     body = chunk.text
     if len(body) > limit:
         body = body[:limit] + "\n[truncated]"

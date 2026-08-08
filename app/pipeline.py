@@ -68,9 +68,9 @@ from app.schemas import (
 from app.tools import execute_read_tool
 from app.tools import tickets
 
-# One draft + one repair — the ladder before the single escalation call.
-# Kept under its M3 name because tests assert the no-escalation call count.
-M3_MAX_MODEL_CALLS = 2
+# One draft + one repair: the whole ladder when no strong tier is wired, and
+# the number of cheap-tier calls before the single escalation call otherwise.
+MAX_CALLS_BEFORE_ESCALATION = 2
 
 # Device IDs follow the registry's fixed format; extraction is a pure
 # function of the user message, so the tool path never depends on the model.

@@ -27,7 +27,7 @@ This is a **fixed deterministic pipeline, not an agent**. No planning loop, no m
 - Prose synthesis constrained to supplied chunks
 - Entity extraction for tool arguments (pulling `device_id` out of a sentence)
 - Ticket title and body drafting
-- Self-reported `confidence` (an escalation *input*, never a decision)
+- Self-reported `confidence` — **telemetry only**. It is not a parameter of `router.decide()`, so no value of it can request or suppress the stronger tier
 
 **The LLM is structurally incapable of** computing a date, deciding coverage, executing a tool, or minting an approval token. Not "instructed not to": the token is HMAC-signed server-side with a key the model never sees, and write tools are unreachable from the draft-handling code path.
 
@@ -68,24 +68,33 @@ app/
   pipeline.py       the ordered steps, the ONLY orchestrator
   llm.py            Anthropic client, typed call wrapper, token capture
   router.py         escalation decision (pure function)
-  retrieval.py      chunk / embed / disk-cache / cosine search
+  retrieval.py      chunk / disk-cache / cosine search
+  embeddings.py     provider clients + select_provider() (OpenAI live, Hash for tests)
   grounding.py      citation + quote-span + numeric verification
-  guards.py         injection scan, HMAC mint/verify
+  guards.py         injection scan, HMAC mint/verify, guardrail telemetry
   audit.py          append-only receipt log
   tools/
     __init__.py     READ_TOOLS registry (model-visible) | write path (not)
     devices.py      read-only lookup
     warranty.py     deterministic calc + RULE_VERSION
     tickets.py      propose() / execute()
-data/kb/*.md        8-10 synthetic docs, ## headings = chunk boundaries
+data/kb/*.md        10 synthetic docs, 33 chunks, ## headings = chunk boundaries
 data/devices.json   12 device records
-data/embeddings.json  cached vectors, keyed by corpus SHA-256
+data/embeddings.json  cached real vectors, keyed by corpus SHA-256
 static/index.html   minimal single-file chat UI
-evals/cases.yaml    ~15 cases across 5 categories
-evals/run_evals.py
-tests/              test_warranty, test_grounding, test_router, test_guards, test_pipeline
-demo.py             4 scripted scenarios, UI-independent fallback
+evals/
+  cases.yaml        22 cases across 7 categories
+  run.py            CLI entry point: python -m evals.run
+  runner.py         case dispatch + per-case isolation
+  graders.py        deterministic graders (no LLM judge)
+  fakes.py          ScriptedLLM / FixtureRetriever
+  report.py         aggregation, gates, console + markdown rendering
+  baseline.json BASELINE.md   committed artifacts of the last full run
+tests/              warranty, grounding, router, guards, pipeline, tools,
+                    approval, retrieval, embeddings, evals, ui
 ```
+
+There is no `demo.py`: the UI is the demo, and `/docs` is its fallback.
 
 Dependencies, deliberately tiny: `fastapi`, `uvicorn`, `pydantic`, `pydantic-settings`, `anthropic`, `httpx`, `pytest`, `pyyaml`.
 
@@ -97,7 +106,7 @@ These are deliberate cuts from the fuller design. State them as choices, not omi
 
 - **Binary `answered` / `refused`.** No partial answers, no `uncovered_claims[]`. If nothing clears the retrieval floor, refuse.
 - **Normal audit receipts, no hash chaining.** Each receipt carries its own `payload_sha256`. No `prev_receipt_sha256`, no chain verification.
-- **~15 eval cases**, all five categories still represented.
+- **Eval suite built to 22 cases in 7 categories** (target was ~15 in 5). The extra weight went to security, approval, and retrieval failure paths.
 - **Minimal HTML UI** — one file, no build step, no framework.
 
 Never cut: warranty determinism, the two-call approval boundary, and the eval suite existing at all. Those three are the interview.
@@ -105,11 +114,13 @@ Never cut: warranty determinism, the two-call approval boundary, and the eval su
 ## Verification — run before claiming done
 
 ```bash
-uv run pytest -q                      # warranty, router, guards, grounding, pipeline
-uv run python evals/run_evals.py      # per-category pass rates + cost/latency table
-uv run uvicorn app.main:app --reload  # then open http://127.0.0.1:8000/
-uv run python demo.py                 # 4 scripted scenarios
+uv sync                               # install
+uv run pytest -q                      # every suite, offline
+uv run python -m evals.run            # per-category pass rates + gates, offline
+uv run uvicorn app.main:app --reload  # then open http://127.0.0.1:8000/ — needs live keys
 ```
+
+The first three need no credentials. `POST /chat` needs `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` as real environment variables — `.env` only feeds `CAREASSIST_*` settings, not provider keys.
 
 Never claim a milestone passes without pasting the actual command output.
 

@@ -105,12 +105,7 @@ def propose(
     return proposal
 
 
-def execute(
-    request: ApprovalRequest,
-    now: datetime | None = None,
-    tickets_path: Path | None = None,
-    audit_path: Path | None = None,
-) -> AuditReceipt:
+def execute(request: ApprovalRequest, now: datetime | None = None) -> AuditReceipt:
     """Verify HMAC + expiry + single-use, write the ticket, append the receipt.
 
     ZERO model calls on this path. Every check precedes every write.
@@ -154,9 +149,10 @@ def execute(
         "created_at": executed_at.isoformat(),
         "trace_id": stored["trace_id"],
     }
-    target = TICKETS_PATH if tickets_path is None else tickets_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a", encoding="utf-8") as fh:
+    # Module-global path, read at call time: tests and the eval runner
+    # redirect writes by rebinding TICKETS_PATH, so there is one way to do it.
+    TICKETS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with TICKETS_PATH.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(ticket_record, sort_keys=True) + "\n")
     _EXECUTED.add(proposal.proposal_id)
 
@@ -169,5 +165,5 @@ def execute(
         payload_sha256=guards.payload_sha256(ticket_record),
         trace_id=stored["trace_id"],
     )
-    audit.append(receipt, path=audit_path)
+    audit.append(receipt)
     return receipt

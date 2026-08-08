@@ -211,6 +211,49 @@ def test_approve_route_rejections_are_403():
     assert ticket_lines() == []
 
 
+# --- misconfiguration is a 503, never a 500 ----------------------------------
+#
+# Both branches are configuration errors, so both must name the variable an
+# operator has to set. The Anthropic branch is a regression guard: the SDK
+# constructs happily with api_key=None and only fails when the request is
+# built, as a bare AnthropicError the adapter does not translate — which
+# surfaced as an opaque 500 on the most likely demo-day misconfiguration.
+
+
+def chat_status_without(monkeypatch, present: dict[str, str]) -> tuple[int, str]:
+    """POST /chat with exactly `present` credentials in the environment."""
+    import app.main as main
+
+    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "VOYAGE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in present.items():
+        monkeypatch.setenv(name, value)
+    main.get_pipeline.cache_clear()
+    try:
+        response = TestClient(app).post(
+            "/chat", json={"session_id": "s1", "message": "Why does the X200 overheat?"}
+        )
+    finally:
+        main.get_pipeline.cache_clear()
+    return response.status_code, str(response.json()["detail"])
+
+
+def test_missing_model_credential_is_503_naming_the_variable(monkeypatch):
+    status, detail = chat_status_without(monkeypatch, present={})
+    assert status == 503
+    assert "ANTHROPIC_API_KEY" in detail
+
+
+def test_missing_embedding_credential_is_503_naming_the_variable(monkeypatch):
+    # A model key present, no embedding key: the next thing to fail must also
+    # be a 503, not a crash. No network — client construction only.
+    status, detail = chat_status_without(
+        monkeypatch, present={"ANTHROPIC_API_KEY": "sentinel-not-a-real-key"}
+    )
+    assert status == 503
+    assert "OPENAI_API_KEY" in detail
+
+
 def test_devices_route():
     client = TestClient(app)
     ok = client.get("/devices/DEV-1001")

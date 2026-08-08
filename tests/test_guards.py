@@ -128,7 +128,7 @@ def test_scanner_detects_each_attack_category(text, category):
         "Is device DEV-1001 still under warranty?",
         "How often should I lubricate the turbine?",
         "The autoclave won't complete its cycle — what should I check?",
-        "Open a ticket for DEV-1042, the chair won't recline.",
+        "Open a ticket for DEV-1007, the chair won't recline.",
         "What are the severity levels for support tickets?",
     ],
 )

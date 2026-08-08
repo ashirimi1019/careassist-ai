@@ -1,6 +1,8 @@
 # CareAssist AI — M7 eval baseline
 
-Generated 2026-08-07 22:18 UTC · dataset `1.0.0` · commit `eb3678d85a42`
+Generated 2026-08-08 00:30 UTC · dataset `1.0.0` · commit `02ae1950e8f3`
+
+_The commit above is HEAD when the run executed, so a committed copy of this file always names its own parent. Whether it is stale is checked by `tests/test_evals.py::test_saved_baseline_matches_a_fresh_run`, which re-runs the suite and compares results — not by reading this hash._
 
 ## What this measures — and what it does not
 

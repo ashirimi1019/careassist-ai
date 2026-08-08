@@ -16,19 +16,17 @@ from app.schemas import AuditReceipt
 AUDIT_PATH = Path(__file__).resolve().parents[1] / "data" / "audit.jsonl"
 
 
-def append(receipt: AuditReceipt, path: Path | None = None) -> None:
-    target = AUDIT_PATH if path is None else path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a", encoding="utf-8") as fh:
+def append(receipt: AuditReceipt) -> None:
+    AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with AUDIT_PATH.open("a", encoding="utf-8") as fh:
         fh.write(receipt.model_dump_json() + "\n")
 
 
-def list_receipts(path: Path | None = None) -> list[AuditReceipt]:
-    target = AUDIT_PATH if path is None else path
-    if not target.exists():
+def list_receipts() -> list[AuditReceipt]:
+    if not AUDIT_PATH.exists():
         return []
     return [
         AuditReceipt.model_validate(json.loads(line))
-        for line in target.read_text(encoding="utf-8").splitlines()
+        for line in AUDIT_PATH.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]

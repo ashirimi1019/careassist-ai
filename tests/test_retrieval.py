@@ -52,7 +52,7 @@ def test_chunking_is_deterministic_and_complete(tmp_path):
 
 def test_real_corpus_chunks_carry_all_fields():
     chunks = load_corpus()
-    assert len(chunks) >= 20  # 9 docs x 3-4 sections
+    assert len(chunks) >= 20  # 10 docs x 3-4 sections
     for c in chunks:
         assert c.doc_id and c.heading and c.text
         assert c.chunk_id == f"{c.doc_id}#{c.chunk_id.split('#')[1]}"

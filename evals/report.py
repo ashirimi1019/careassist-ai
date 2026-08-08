@@ -136,6 +136,11 @@ def build_report(
         "dataset_version": dataset["dataset_version"],
         "milestone": dataset.get("milestone", "M7"),
         "git_commit": _git_commit(),
+        # HEAD at run time, which is by construction the commit BEFORE the one
+        # that stores this file. A committed artifact cannot name its own
+        # commit; the field is a provenance pointer, not a freshness check.
+        # Freshness is `tests/test_evals.py::test_saved_baseline_matches_a_fresh_run`.
+        "git_commit_note": "HEAD when the run executed; the commit storing this artifact is its child",
         # Deliberately timestamp-free so two runs at the same commit produce a
         # byte-identical file — reproducibility is testable, not asserted.
         "provenance": {
@@ -314,6 +319,13 @@ def render_markdown(report: dict[str, Any], results: list[CaseResult], generated
     add("# CareAssist AI — M7 eval baseline")
     add("")
     add(f"Generated {generated_at} · dataset `{report['dataset_version']}` · commit `{report['git_commit'][:12]}`")
+    add("")
+    add(
+        "_The commit above is HEAD when the run executed, so a committed copy of this "
+        "file always names its own parent. Whether it is stale is checked by "
+        "`tests/test_evals.py::test_saved_baseline_matches_a_fresh_run`, which re-runs "
+        "the suite and compares results — not by reading this hash._"
+    )
     add("")
     add("## What this measures — and what it does not")
     add("")
