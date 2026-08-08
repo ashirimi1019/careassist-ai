@@ -1,7 +1,27 @@
-.claude/settings.local.json
+# Local agent/editor settings — never public
+.claude/
+.vscode/
+.idea/
+
+# Environments and credentials
 .venv/
+.env
+.env.*
+*.pem
+*.key
+
+# Python build/test artifacts
 __pycache__/
 .pytest_cache/
-.env
+*.egg-info/
+build/
+dist/
+
+# Runtime-generated stores (approval events, tickets, temp audit files)
 data/tickets.jsonl
 data/audit.jsonl
+data/audit.jsonl.tmp
+
+# OS noise
+.DS_Store
+Thumbs.db

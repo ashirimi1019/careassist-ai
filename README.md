@@ -8,6 +8,16 @@ This is a **fixed deterministic pipeline, not an agent**: no planning loop, no m
 
 Design documents: [SPEC.md](SPEC.md) · [docs/architecture.md](docs/architecture.md) · [docs/implementation-plan.md](docs/implementation-plan.md)
 
+## ⚠️ What this is — and is not
+
+**This is an interview/demo architecture study, not a production system and not a medical device.** All data is synthetic: the equipment models, knowledge-base documents, device registry, serial numbers, and clinics are invented for the demo. Nothing here should inform the servicing of real dental equipment or any clinical decision.
+
+**Run it locally with your own API keys. Do not deploy it to the public internet as-is.** The build deliberately has **no authentication, no rate limiting, and no spending quotas** — those are out of scope by design (each is justified in `docs/architecture.md` §Deliberate exclusions). The architecture bounds cost *per request* (hard cap of three model calls, bounded prompt size), but nothing bounds *how many requests* a caller can send: an openly hosted instance would let anyone drain the API credits behind it. A hosted deployment would additionally need durable approval/idempotency storage, a stable `CAREASSIST_HMAC_SECRET`, and real logging/monitoring.
+
+To try it, clone and run locally with **your own** `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` (both metered, paid provider keys — you bear the cost of your own requests). Everything except the live `/chat` path — the full test suite, the eval suite, warranty math, and the approval boundary — runs offline with no keys at all.
+
+The tag **`interview-ready-v1`** marks the exact build that passed an independent multi-round external code review; check it out to inspect the audited state.
+
 ---
 
 ## Install
@@ -21,7 +31,7 @@ Python ≥ 3.11. Dependencies are deliberately few: `fastapi`, `uvicorn`, `pydan
 ## Run the checks — no credentials, no network
 
 ```bash
-uv run pytest -q             # 282 tests
+uv run pytest -q             # 316 tests
 uv run python -m evals.run   # 22 eval cases, 7 categories, gates enforced
 ```
 
@@ -53,7 +63,7 @@ Both keys must be **real environment variables**. The `.env` file is read by `py
 
 | | Offline | Needs a live key |
 |---|---|---|
-| Unit and integration suites | ✅ all 282 | — |
+| Unit and integration suites | ✅ all 316 | — |
 | Eval suite and gates | ✅ all 22 cases | — |
 | Warranty math, approval, HMAC, audit receipts | ✅ | — |
 | Corpus embeddings | ✅ committed in `data/embeddings.json` (real `text-embedding-3-small` vectors) | only if `data/kb/` changes |
