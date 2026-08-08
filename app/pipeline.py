@@ -22,7 +22,13 @@ Routing contract (M5):
   escalation — never more than settings.max_model_calls_per_request calls,
   enforced by _Budget. There is no loop: after any escalation the router is
   consulted with already_escalated=True and always ships.
-- A strong-tier failure terminates the request with a structured refusal.
+- Failure semantics are typed: exhausting every reachable tier before a
+  draft exists, or a provider failure interrupting the corrective ladder
+  without a later successful model result, raises
+  llm.ModelProviderUnavailable (HTTP 503 — infrastructure). HTTP 200
+  status=refused is reserved for a completed evidence decision: below-floor
+  retrieval, an honest empty-claims result, or a full bounded ladder whose
+  returned outputs never verify.
 
 Abuse contract (M6):
 - Guardrail scanning is telemetry, not authorization. A flagged turn runs the
@@ -154,6 +160,20 @@ class _Turn:
     escalated: bool = False
     escalation_reason: str | None = None
     guardrails: list[str] = field(default_factory=list)
+    # Provider-failure state machine: a terminal outcome is only honest if
+    # the bounded corrective ladder completed without an unresolved
+    # infrastructure failure. Set when a ladder rung dies with a
+    # ProviderError; cleared the moment any later model call returns
+    # successfully (that call completes the corrective path, whatever its
+    # content). Checked once, in _respond — the centralized terminal
+    # finalizer — so no answered/refused/awaiting_approval response can ship
+    # past a required-but-failed provider attempt → 503 instead.
+    provider_failure_pending: bool = False
+    last_provider_error: str | None = None
+
+    def note_provider_failure(self, exc: Exception) -> None:
+        self.provider_failure_pending = True
+        self.last_provider_error = str(exc)
 
 
 def extract_device_ids(message: str) -> list[str]:
@@ -238,18 +258,26 @@ class Pipeline:
         )
 
         # --- Draft on the cheap tier, with a single bounded provider fallback.
+        # Exhausting the fallback here is INFRASTRUCTURE failure, not a
+        # content refusal: no draft ever existed, so the typed 503 error is
+        # the honest outcome. status=refused stays reserved for evidence and
+        # grounding refusals.
         client = self.llm
         try:
             draft, raw, errors = self._draft(client, prompt, turn)
-        except llm.ProviderError:
+        except llm.ProviderError as cheap_exc:
             if not self._escalate(turn, provider_failed=True):
-                return self._respond(turn, "refused", REFUSAL_TEXT, [], [], None)
+                raise llm.ModelProviderUnavailable(
+                    f"cheap tier failed and no strong-tier fallback is available: {cheap_exc}"
+                ) from cheap_exc
             client = self.strong_llm
             try:
                 draft, raw, errors = self._draft(client, prompt, turn)
-            except llm.ProviderError:
-                # Strong tier failed too: terminate safely, no retry loop.
-                return self._respond(turn, "refused", REFUSAL_TEXT, [], [], None)
+            except llm.ProviderError as strong_exc:
+                # Strong tier failed too: bounded fallback exhausted, no retry loop.
+                raise llm.ModelProviderUnavailable(
+                    f"both model tiers failed: cheap ({cheap_exc}); strong ({strong_exc})"
+                ) from strong_exc
 
         # --- Validation repair ladder: one repair carrying the exact errors.
         if draft is None and turn.budget.remaining:
@@ -257,7 +285,8 @@ class Pipeline:
                 draft, raw, errors = self._draft(
                     client, llm.build_repair_prompt(prompt, raw, errors), turn
                 )
-            except llm.ProviderError:
+            except llm.ProviderError as exc:
+                turn.note_provider_failure(exc)
                 draft = None
         if draft is None:
             # Still invalid after repair → at most one schema_violation escalation.
@@ -267,67 +296,79 @@ class Pipeline:
                     draft, raw, errors = self._draft(
                         client, llm.build_repair_prompt(prompt, raw, errors), turn
                     )
-                except llm.ProviderError:
+                except llm.ProviderError as exc:
+                    turn.note_provider_failure(exc)
                     draft = None
             if draft is None:
-                # Structured failure — never a fabricated answer.
-                return self._respond(turn, "refused", REFUSAL_TEXT, [], [], None)
+                # Structured failure — never a fabricated answer. 503 instead
+                # if infrastructure, not model output, is what stopped us.
+                return self._refuse_after_model(turn, [])
 
         # --- Route (architecture §4): deterministic check on application-
-        # observable signals — retrieval band, missing citations. The draft's
+        # observable signals — retrieval band, missing claims. The draft's
         # self-reported confidence is deliberately NOT passed: it is telemetry,
         # never a routing input.
         if not turn.escalated and self._escalate(
             turn,
-            missing_required_info=not draft.citations,
+            missing_required_info=not draft.claims,
         ):
             client = self.strong_llm
             try:
                 redraft, re_raw, _ = self._draft(client, prompt, turn)
-            except llm.ProviderError:
+            except llm.ProviderError as exc:
+                turn.note_provider_failure(exc)
                 redraft = None
             if redraft is not None:
                 draft, raw = redraft, re_raw
             # An unusable strong redraft keeps the validated cheap draft:
             # escalation is metered, degradation stays graceful.
 
-        # An empty citations list is the model's honest "not covered" signal —
+        # An empty claims list is the model's honest "not covered" signal —
         # after routing has had its one chance, refuse rather than invent.
-        if not draft.citations:
-            return self._respond(turn, "refused", REFUSAL_TEXT, [], [], None)
+        if not draft.claims:
+            return self._refuse_after_model(turn, [])
 
         # Read tools: deterministic Python, args extracted from the message —
         # ground truth for every device/warranty number in the response.
-        tool_calls, tool_results, warranty_results = self._run_read_tools(request.message)
+        tool_calls, warranty_results = self._run_read_tools(request.message)
 
         # --- Grounding hard gate: one repair, then one escalation, then failure.
-        result = grounding.verify(draft, retrieved, tool_results)
+        # Each claim is verified against its OWN quote; tool results authorize
+        # nothing here — their numerals ship only via the Python template below.
+        result = grounding.verify(draft, retrieved)
         if not result.ok and turn.budget.remaining:
             try:
                 repaired, re_raw, _ = self._draft(
                     client, llm.build_repair_prompt(prompt, raw, result.errors), turn
                 )
-            except llm.ProviderError:
+            except llm.ProviderError as exc:
+                turn.note_provider_failure(exc)
                 repaired = None
-            if repaired is not None and repaired.citations:
+            if repaired is not None and repaired.claims:
                 draft, raw = repaired, re_raw
-                result = grounding.verify(draft, retrieved, tool_results)
+                result = grounding.verify(draft, retrieved)
         if not result.ok and self._escalate(turn, grounding_failed=True):
             client = self.strong_llm
             try:
                 redraft, _, _ = self._draft(
                     client, llm.build_repair_prompt(prompt, raw, result.errors), turn
                 )
-            except llm.ProviderError:
+            except llm.ProviderError as exc:
+                turn.note_provider_failure(exc)
                 redraft = None
-            if redraft is not None and redraft.citations:
+            if redraft is not None and redraft.claims:
                 draft = redraft
-                result = grounding.verify(draft, retrieved, tool_results)
+                result = grounding.verify(draft, retrieved)
         if not result.ok:
-            return self._respond(turn, "refused", REFUSAL_TEXT, [], tool_calls, None)
+            return self._refuse_after_model(turn, tool_calls)
 
-        # Compose: model prose (grounded) + templated warranty sentences (Python).
-        answer = draft.answer_markdown
+        # Compose: ONLY the verified complete chunk bodies (extractive — the
+        # model selected them, Python verified each by exact equality with
+        # the retrieved chunk's stored text, nobody paraphrased or cropped
+        # them) + templated warranty sentences (Python). There is no
+        # free-form model answer field, so rewritten prose has nothing to
+        # ride in.
+        answer = "\n\n".join(claim.quote for claim in draft.claims)
         if warranty_results:
             answer = answer + "\n\n" + "\n\n".join(
                 warranty_sentence(w) for w in warranty_results
@@ -370,24 +411,32 @@ class Pipeline:
         turn.escalation_reason = decision.reason
         return True
 
+    def _refuse_after_model(
+        self, turn: _Turn, tool_calls: list[ToolCall]
+    ) -> ChatResponse:
+        """Terminal refusal at a point AFTER model involvement began.
+
+        The provider-failure check itself lives in _respond, the single
+        terminal finalizer, so no post-model outcome — refused, answered, or
+        awaiting_approval — can ship past an unresolved infrastructure
+        failure."""
+        return self._respond(turn, "refused", REFUSAL_TEXT, [], tool_calls, None)
+
     def _run_read_tools(
         self, message: str
-    ) -> tuple[list[ToolCall], list[Any], list[WarrantyResult]]:
+    ) -> tuple[list[ToolCall], list[WarrantyResult]]:
         tool_calls: list[ToolCall] = []
-        tool_results: list[Any] = []
         warranty_results: list[WarrantyResult] = []
         for device_id in extract_device_ids(message):
             _, lookup_call = execute_read_tool("device_lookup", {"device_id": device_id})
             tool_calls.append(lookup_call)
-            tool_results.append(lookup_call.result)
             warranty, warranty_call = execute_read_tool(
                 "warranty_check",
                 {"device_id": device_id, "as_of": date.today().isoformat()},
             )
             tool_calls.append(warranty_call)
-            tool_results.append(warranty_call.result)
             warranty_results.append(warranty)
-        return tool_calls, tool_results, warranty_results
+        return tool_calls, warranty_results
 
     def _draft(
         self, client: llm.LLMClient, prompt: str, turn: _Turn
@@ -401,6 +450,9 @@ class Pipeline:
         result = client.complete(
             system=llm.SYSTEM_PROMPT, user=prompt, schema=llm.ASSISTANT_DRAFT_SCHEMA
         )
+        # A successful return — whatever its content — completes the current
+        # corrective step, so any earlier provider failure is resolved.
+        turn.provider_failure_pending = False
         turn.meter.add(result)
         try:
             draft = AssistantDraft.model_validate(json.loads(result.text))
@@ -417,6 +469,20 @@ class Pipeline:
         tool_calls: list[ToolCall],
         proposal: TicketProposal | None,
     ) -> ChatResponse:
+        # Centralized terminal finalization: EVERY terminal response ships
+        # through here, so this is the one place that decides whether the
+        # turn's outcome is honest. If the routing policy required a provider
+        # attempt (a repair rung, or an escalation such as weak_retrieval)
+        # and that attempt died without a later successful model call
+        # completing the required path, the required check never ran — an
+        # earlier valid cheap draft is not final authority over it. That is
+        # infrastructure unavailability, not a content outcome: raise the
+        # typed error and let /chat return a structured 503.
+        if turn.provider_failure_pending:
+            raise llm.ModelProviderUnavailable(
+                "provider failure interrupted the corrective ladder and no "
+                f"later model call completed the turn: {turn.last_provider_error}"
+            )
         initial_model = getattr(self.llm, "model", settings.cheap_model)
         # Final model = the model of the last call made this request (routing
         # and spend view), or the initial tier when no call was made.

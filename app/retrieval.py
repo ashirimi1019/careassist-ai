@@ -14,7 +14,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from app.config import settings
-from app.embeddings import EmbeddingProvider
+from app.embeddings import EmbeddingProvider, EmbeddingProviderError
 
 _DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 KB_DIR = _DATA_DIR / "kb"
@@ -86,12 +86,39 @@ def corpus_sha256(chunks: list[Chunk]) -> str:
 
 
 def cosine(a: list[float], b: list[float]) -> float:
+    # Defense in depth: zip() would silently truncate mismatched vectors and
+    # produce an apparently valid score. Fail loudly instead — the Retriever
+    # checks dimensions before ever calling this, so reaching here with a
+    # mismatch means a validation layer was bypassed.
+    if len(a) != len(b):
+        raise EmbeddingProviderError(
+            f"cosine over mismatched vector dimensions: {len(a)} vs {len(b)}"
+        )
     dot = sum(x * y for x, y in zip(a, b))
     norm_a = math.sqrt(sum(x * x for x in a))
     norm_b = math.sqrt(sum(x * x for x in b))
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
     return dot / (norm_a * norm_b)
+
+
+def _vectors_valid(vectors: dict[str, list[float]]) -> bool:
+    """Corpus vector sanity: non-empty, finite numerics, ONE dimensionality."""
+    if not vectors:
+        return False
+    dims: set[int] = set()
+    for vector in vectors.values():
+        if not isinstance(vector, list) or not vector:
+            return False
+        dims.add(len(vector))
+        for value in vector:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                return False
+    return len(dims) == 1
 
 
 class Retriever:
@@ -108,21 +135,51 @@ class Retriever:
         self.corpus_sha256 = corpus_sha256(self.chunks)
         self.cache_path = cache_path
         self.vectors = self._load_or_build()
+        # The one expected embedding dimension. Guaranteed consistent by the
+        # _vectors_valid checks in _load_or_build; every query vector must
+        # match it exactly before any cosine runs.
+        self.dim = len(next(iter(self.vectors.values())))
 
     def _load_or_build(self) -> dict[str, list[float]]:
         chunk_ids = [c.chunk_id for c in self.chunks]
+        cached: dict | None = None
         if self.cache_path.exists():
-            cached = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            try:
+                decoded = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                if isinstance(decoded, dict):
+                    cached = decoded
+            except (json.JSONDecodeError, UnicodeError):
+                # A torn or non-UTF-8 cache is a miss. Rebuild it from the
+                # provider, validate the replacement, and only then cache it.
+                pass
+        if cached is not None:
+            cached_vectors = cached.get("vectors")
             if (
                 cached.get("corpus_sha256") == self.corpus_sha256
                 and cached.get("provider") == self.provider.name
-                and set(cached.get("vectors", {})) == set(chunk_ids)
+                and isinstance(cached_vectors, dict)
+                and set(cached_vectors) == set(chunk_ids)
+                # A key-complete cache with malformed vectors (non-finite,
+                # empty, ragged dimensionality) is a MISS, not an error: it
+                # is rebuilt from the provider rather than trusted.
+                and _vectors_valid(cached_vectors)
             ):
-                return cached["vectors"]  # cache hit: no embedding calls
+                return cached_vectors  # cache hit: no embedding calls
 
-        vectors = dict(
-            zip(chunk_ids, self.provider.embed([c.text for c in self.chunks]))
-        )
+        embedded = self.provider.embed([c.text for c in self.chunks])
+        if len(embedded) != len(chunk_ids):
+            # dict(zip(...)) would silently drop the difference.
+            raise EmbeddingProviderError(
+                f"provider returned {len(embedded)} corpus vectors for "
+                f"{len(chunk_ids)} chunks"
+            )
+        vectors = dict(zip(chunk_ids, embedded))
+        if not _vectors_valid(vectors):
+            # Never cache malformed vectors, whatever produced them.
+            raise EmbeddingProviderError(
+                "provider returned malformed corpus vectors (empty, ragged, "
+                "or non-finite); refusing to cache them"
+            )
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         self.cache_path.write_text(
             json.dumps(
@@ -142,6 +199,13 @@ class Retriever:
         k = settings.retrieval_top_k if top_k is None else top_k
         k = max(1, min(k, MAX_TOP_K))
         query_vec = self.provider.embed([query])[0]
+        if len(query_vec) != self.dim:
+            # Without this check, zip() inside cosine would silently truncate
+            # and rank on garbage. Dimension mismatch is infrastructure: 503.
+            raise EmbeddingProviderError(
+                f"query embedding dimension {len(query_vec)} does not match "
+                f"corpus dimension {self.dim}"
+            )
         scored = sorted(
             (
                 ScoredChunk(

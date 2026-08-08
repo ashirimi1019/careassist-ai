@@ -103,9 +103,14 @@ def neutralize_chunk(chunk: Chunk) -> str:
 
     The body is also clamped to `settings.max_chunk_chars` (M6): prompt size
     stays bounded by configuration rather than by whatever a document happens
-    to contain. Truncation is safe for grounding because the model can only
-    quote what it was shown, and any such quote is still a substring of the
-    full chunk.
+    to contain. Interaction with grounding, stated honestly: grounding
+    requires the quote to EQUAL the chunk's full stored text, so a chunk that
+    was truncated in the prompt may be impossible to ground — the model never
+    saw the whole body, its quote cannot equal it, and the draft fails CLOSED
+    into the repair/refuse ladder (never an ungrounded answer). Every current
+    KB chunk is far below the configured limit, so this path is a bound on
+    hostile/oversized documents, not a normal-operation cost. Do not weaken
+    whole-chunk equality to accommodate truncation.
     """
     limit = settings.max_chunk_chars
     body = chunk.text

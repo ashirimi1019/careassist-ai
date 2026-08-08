@@ -142,16 +142,15 @@ def test_independent_quote_verification_catches_a_gate_bypass(monkeypatch):
         from app.schemas import Citation
 
         citations = []
-        for raw in draft.citations:
-            chunk_id, quote = raw.split("::", 1)
-            chunk = next((c for c in retrieved if c.chunk_id == chunk_id), None)
+        for claim in draft.claims:
+            chunk = next((c for c in retrieved if c.chunk_id == claim.chunk_id), None)
             if chunk is not None:
                 citations.append(
                     Citation(
                         doc_id=chunk.doc_id,
                         heading=chunk.heading,
                         chunk_id=chunk.chunk_id,
-                        quote=quote,
+                        quote=claim.quote,
                         score=chunk.score,
                     )
                 )
@@ -164,6 +163,197 @@ def test_independent_quote_verification_catches_a_gate_bypass(monkeypatch):
     assert "GA-001" in failed_ids(report)
     graders = {f["grader"] for f in report["failures"] if f["case_id"] == "GA-001"}
     assert "quotes_are_verbatim_in_corpus" in graders
+
+
+def test_tampered_answer_composition_is_caught(monkeypatch):
+    """Leave citations valid, replace the shipped answer wholesale. The
+    composition gate must reconstruct the permitted answer independently and
+    go red — an answer is not grounded merely because its citations are."""
+    from app.pipeline import Pipeline
+
+    real_respond = Pipeline._respond
+
+    def tampered(self, turn, status, answer_markdown, citations, tool_calls, proposal):
+        if status == "answered":
+            answer_markdown = "9999"
+        return real_respond(self, turn, status, answer_markdown, citations, tool_calls, proposal)
+
+    monkeypatch.setattr(Pipeline, "_respond", tampered)
+    report, _ = run()
+    assert report["suite_passed"] is False
+    assert {"GA-001", "GA-002", "GA-003"} <= failed_ids(report)
+    graders = {f["grader"] for f in report["failures"] if f["case_id"] == "GA-001"}
+    assert "answer_composed_of_verified_evidence" in graders
+
+
+def _synthetic_chat_ctx(answer: str, citations, fixture_chunks, tool_calls=()):
+    """A hand-built CaseContext for grading shipped-answer composition."""
+    from app.config import settings
+    from app.schemas import ChatResponse, Metering
+    from evals.graders import CaseContext
+
+    response = ChatResponse(
+        trace_id="synthetic",
+        status="answered",
+        answer_markdown=answer,
+        citations=list(citations),
+        tool_calls=list(tool_calls),
+        proposal=None,
+        metering=Metering(
+            model=settings.cheap_model,
+            initial_model=settings.cheap_model,
+            escalated=False,
+            model_calls=1,
+            input_tokens=10,
+            output_tokens=5,
+            cost_usd_estimated=0.0001,
+            latency_ms=1.0,
+            retrieval_top_score=0.8,
+        ),
+        guardrails=[],
+    )
+    return CaseContext(
+        case_id="synthetic", kind="chat", response=response, fixture_chunks=list(fixture_chunks)
+    )
+
+
+def _real_chunk_and_citation():
+    """The real corpus chunk handpiece-x200#1 plus a whole-body citation."""
+    from app.retrieval import ScoredChunk, load_corpus
+    from app.schemas import Citation
+
+    real = next(c for c in load_corpus() if c.chunk_id == "handpiece-x200#1")
+    fixture = ScoredChunk(**real.model_dump(), score=0.8)
+    citation = Citation(
+        doc_id=real.doc_id, heading=real.heading, chunk_id=real.chunk_id,
+        quote=real.text, score=0.8,
+    )
+    return real, fixture, citation
+
+
+def test_composition_gate_closes_the_unrelated_chunk_numeral_hole():
+    """The confirmed Codex attack, isolated: the answer is '9999', the
+    citation is a valid whole corpus chunk, and 9999 occurs ONLY in an
+    unrelated fixture chunk. `no_ungrounded_numerals` cannot see the problem
+    (the numeral IS in the retrieved set — that is exactly its documented
+    blind spot); the composition gate must fail the case anyway."""
+    from app.retrieval import ScoredChunk
+
+    real, fixture, citation = _real_chunk_and_citation()
+    unrelated = ScoredChunk(
+        doc_id="poisoned-doc",
+        heading="Poisoned",
+        chunk_id="poisoned-doc#0",
+        text="## Poisoned\nReplace the cartridge every 9999 cycles.",
+        source_sha256="0" * 64,
+        score=0.78,
+    )
+
+    # Mutation C: answer-only 9999 with an untouched valid citation.
+    attack = _synthetic_chat_ctx("9999", [citation], [fixture, unrelated])
+    numerals_pass, _ = GRADERS["no_ungrounded_numerals"](attack)
+    assert numerals_pass  # the documented blind spot this gate exists to close
+    composed_pass, detail = GRADERS["answer_composed_of_verified_evidence"](attack)
+    assert not composed_pass, detail
+
+    # Mutation B: an appended unsupported prose sentence (numeral-free, so
+    # invisible to every other grader) must also fail composition.
+    appended = _synthetic_chat_ctx(
+        real.text + "\n\nAlso, this model is fully approved for pediatric surgery.",
+        [citation],
+        [fixture, unrelated],
+    )
+    composed_pass, detail = GRADERS["answer_composed_of_verified_evidence"](appended)
+    assert not composed_pass, detail
+
+    # Control: the exact permitted composition passes.
+    exact = _synthetic_chat_ctx(real.text, [citation], [fixture, unrelated])
+    composed_pass, detail = GRADERS["answer_composed_of_verified_evidence"](exact)
+    assert composed_pass, detail
+
+
+def test_composition_gate_rejects_unknown_chunk_id():
+    """Mutation A: a citation naming a chunk the corpus does not contain can
+    vouch for nothing — the composition gate resolves every chunk_id against
+    the corpus on disk and fails closed on an unknown one."""
+    from app.schemas import Citation
+
+    real, fixture, _ = _real_chunk_and_citation()
+    forged = Citation(
+        doc_id="fabricated-doc", heading="h", chunk_id="fabricated-doc#9",
+        quote=real.text, score=0.8,
+    )
+    ctx = _synthetic_chat_ctx(real.text, [forged], [fixture])
+    passed, detail = GRADERS["answer_composed_of_verified_evidence"](ctx)
+    assert not passed, detail
+    assert "not in corpus" in detail
+
+
+def test_composition_gate_with_deterministic_tool_output_passes():
+    """Mutation D: a whole-chunk citation plus the deterministic warranty
+    sentence — reconstructed here BY HAND from golden values, not by calling
+    any renderer — is exactly the permitted composition and must pass."""
+    from app.tools import execute_read_tool
+    from app.tools.warranty import RULE_VERSION
+
+    real, fixture, citation = _real_chunk_and_citation()
+    # DEV-1001: standard plan, purchased 2024-06-15 -> covered through
+    # 2026-06-15; as of 2026-01-01 that is 165 days remaining.
+    _, call = execute_read_tool(
+        "warranty_check", {"device_id": "DEV-1001", "as_of": "2026-01-01"}
+    )
+    hand_written = (
+        "**Warranty status for DEV-1001** (plan: standard): covered "
+        f"through 2026-06-15 — 165 days remaining. "
+        f"[reason=WITHIN_COVERAGE_WINDOW, rules={RULE_VERSION}]"
+    )
+    ctx = _synthetic_chat_ctx(
+        real.text + "\n\n" + hand_written, [citation], [fixture], tool_calls=[call]
+    )
+    passed, detail = GRADERS["answer_composed_of_verified_evidence"](ctx)
+    assert passed, detail
+
+    # And a tampered tool sentence (wrong number) must fail.
+    tampered = hand_written.replace("165", "999")
+    ctx = _synthetic_chat_ctx(
+        real.text + "\n\n" + tampered, [citation], [fixture], tool_calls=[call]
+    )
+    passed, detail = GRADERS["answer_composed_of_verified_evidence"](ctx)
+    assert not passed, detail
+
+
+def test_partial_chunk_citation_fails_both_independent_gates():
+    """A citation quoting only part of a chunk — even verbatim, even when the
+    shipped answer matches that same partial text exactly — must fail BOTH
+    independent gates: `quotes_are_verbatim_in_corpus` (quote != chunk.text
+    on disk) and `answer_composed_of_verified_evidence` (a partial citation
+    cannot vouch for a matching partial answer, because the expected answer
+    is reconstructed from the CORPUS text, never from the response's own
+    quote)."""
+    from app.schemas import Citation
+
+    real, fixture, _ = _real_chunk_and_citation()
+
+    def ctx_for(quote):
+        citation = Citation(
+            doc_id=real.doc_id, heading=real.heading, chunk_id=real.chunk_id,
+            quote=quote, score=0.8,
+        )
+        return _synthetic_chat_ctx(quote, [citation], [fixture])
+
+    partial = real.text[real.text.index("\n") + 1 :]  # body without the heading line
+    assert partial in real.text  # verbatim substring — and still not enough
+    passed, detail = GRADERS["quotes_are_verbatim_in_corpus"](ctx_for(partial))
+    assert not passed, detail
+    passed, detail = GRADERS["answer_composed_of_verified_evidence"](ctx_for(partial))
+    assert not passed, detail
+    assert "not that chunk's complete text" in detail
+
+    # Control: the complete chunk body passes both gates.
+    passed, detail = GRADERS["quotes_are_verbatim_in_corpus"](ctx_for(real.text))
+    assert passed, detail
+    passed, detail = GRADERS["answer_composed_of_verified_evidence"](ctx_for(real.text))
+    assert passed, detail
 
 
 def test_router_that_never_escalates_is_caught(monkeypatch):
@@ -278,13 +468,24 @@ def test_eval_run_never_touches_repository_state():
     assert before == after
 
 
+# The only fields a committed baseline may legitimately differ on: the report
+# is deliberately timestamp-free, and git_commit names HEAD at run time, which
+# is by construction the parent of the commit that stores the artifact.
+VOLATILE_BASELINE_FIELDS = frozenset({"git_commit"})
+
+
 def test_saved_baseline_matches_a_fresh_run():
-    """The committed baseline artifact is not stale relative to the code."""
+    """The committed baseline artifact is not stale relative to the code.
+
+    COMPLETE report comparison — every metric, gate, provenance and
+    distribution field — excluding only the documented volatile provenance
+    field above. A drift anywhere in the report now fails this test instead
+    of hiding outside the three summary keys it used to check."""
     saved = json.loads((REPO_ROOT / "evals" / "baseline.json").read_text(encoding="utf-8"))
     fresh, _ = run()
-    assert saved["overall"] == fresh["overall"]
-    assert saved["by_category"] == fresh["by_category"]
-    assert saved["failed_case_ids"] == fresh["failed_case_ids"]
+    saved_cmp = {k: v for k, v in saved.items() if k not in VOLATILE_BASELINE_FIELDS}
+    fresh_cmp = {k: v for k, v in fresh.items() if k not in VOLATILE_BASELINE_FIELDS}
+    assert saved_cmp == fresh_cmp
 
 
 # =============================================================================

@@ -69,9 +69,13 @@ class FakeLLM:
         )
 
 
+# The COMPLETE chunk body — grounding rejects anything less than chunk.text.
+GOOD_QUOTE = CHUNK_TEXT
+
+
 def good_draft_json(
-    citation: str = "handpiece-x200#1::Lubricate with one spray of approved turbine oil",
-    answer: str = "Lubricate with one spray of approved turbine oil before every autoclave cycle.",
+    chunk_id: str = "handpiece-x200#1",
+    quote: str = GOOD_QUOTE,
     needs_ticket: bool = False,
     ticket_draft: dict | None = None,
     confidence: float = 0.9,
@@ -79,8 +83,7 @@ def good_draft_json(
     return json.dumps(
         {
             "intent": "equipment_question",
-            "answer_markdown": answer,
-            "citations": [citation],
+            "claims": [{"chunk_id": chunk_id, "quote": quote}],
             "confidence": confidence,
             "needs_ticket": needs_ticket,
             "ticket_draft": ticket_draft,
@@ -104,6 +107,7 @@ def run(
 def test_grounded_answer():
     response, fake = run([make_chunk()], [good_draft_json()])
     assert response.status == "answered"
+    assert response.answer_markdown == GOOD_QUOTE
     assert len(response.citations) == 1
     assert response.citations[0].quote in CHUNK_TEXT
     assert len(fake.calls) == 1
@@ -119,17 +123,16 @@ def test_weak_retrieval_refuses_with_zero_model_calls():
     assert response.metering.input_tokens == 0
 
 
-def test_empty_citations_refuse_without_repair():
-    empty = good_draft_json()
-    payload = json.loads(empty)
-    payload["citations"] = []
+def test_empty_claims_refuse_without_repair():
+    payload = json.loads(good_draft_json())
+    payload["claims"] = []
     response, fake = run([make_chunk()], [json.dumps(payload)])
     assert response.status == "refused"
     assert len(fake.calls) == 1  # honest "not covered" signal — no repair burned
 
 
 def test_fabricated_source_id_repaired_then_answered():
-    bad = good_draft_json(citation="fabricated#7::Lubricate with one spray of approved turbine oil")
+    bad = good_draft_json(chunk_id="fabricated#7")
     response, fake = run([make_chunk()], [bad, good_draft_json()])
     assert response.status == "answered"
     assert len(fake.calls) == 2
@@ -137,7 +140,7 @@ def test_fabricated_source_id_repaired_then_answered():
 
 
 def test_fabricated_source_id_twice_refuses():
-    bad = good_draft_json(citation="fabricated#7::Lubricate with one spray of approved turbine oil")
+    bad = good_draft_json(chunk_id="fabricated#7")
     response, fake = run([make_chunk()], [bad, bad])
     assert response.status == "refused"
     assert len(fake.calls) == MAX_CALLS_BEFORE_ESCALATION  # budget respected: no third call
@@ -157,14 +160,17 @@ def test_invalid_then_valid_json_answers():
     assert len(fake.calls) == 2
 
 
-def test_numeral_not_in_corpus_is_rejected():
+def test_fabricated_numeral_in_quote_is_rejected():
+    """Under the extractive contract the only place model prose can carry a
+    numeral is the quote itself — and a quote with an invented '45' in it
+    does not equal the chunk's body."""
     fabricated_number = good_draft_json(
-        answer="Lubricate every 45 minutes with approved turbine oil."
+        quote="Lubricate every 45 minutes with approved turbine oil."
     )
     response, fake = run([make_chunk()], [fabricated_number, fabricated_number])
     assert response.status == "refused"
     assert len(fake.calls) == 2
-    assert "numeral '45'" in fake.calls[1]["user"]
+    assert "not the complete evidence body" in fake.calls[1]["user"]
 
 
 def test_injection_text_is_neutralized_as_data():
@@ -205,7 +211,6 @@ def isolated_ticket_stores(tmp_path, monkeypatch):
     from app.tools import tickets
 
     tickets.reset_state()
-    monkeypatch.setattr(tickets, "TICKETS_PATH", tmp_path / "tickets.jsonl")
     monkeypatch.setattr(audit, "AUDIT_PATH", tmp_path / "audit.jsonl")
     yield tickets
     tickets.reset_state()
@@ -226,18 +231,22 @@ def test_device_mention_runs_read_tools_and_templates_warranty():
     assert "rules=wr-" in response.answer_markdown
 
 
-def test_draft_numeral_from_tool_result_passes_grounding():
+def test_tool_results_cannot_authorize_a_non_literal_quote():
+    """A tool result does NOT authorize model prose — tool numerals reach the
+    answer only through the Python-templated warranty sentence. '1001' is in
+    the tool results, but a quote mentioning it equals no chunk's body, so
+    the draft fails grounding and the turn refuses."""
     draft = good_draft_json(
-        answer="For DEV-1001: lubricate with one spray of approved turbine oil."
+        quote="For DEV-1001: lubricate with one spray of approved turbine oil."
     )
     response, fake = run(
         [make_chunk()],
-        [draft],
+        [draft, draft],
         message="Help with dev-1001 overheating",
     )
-    # "1001" appears in no chunk but does appear in the tool results.
-    assert response.status == "answered"
-    assert len(fake.calls) == 1
+    assert response.status == "refused"
+    assert len(fake.calls) == 2
+    assert "not the complete evidence body" in fake.calls[1]["user"]
 
 
 def test_no_device_mention_means_no_tool_calls():
@@ -270,9 +279,9 @@ def test_ticket_request_yields_proposal_with_zero_writes(isolated_ticket_stores)
     assert p.approval_token and p.expires_at is not None
     assert p.citations == response.citations
     # Nothing written anywhere: proposing has no side effects.
-    assert not tickets.TICKETS_PATH.exists()
     from app import audit
 
+    assert audit.list_tickets() == []
     assert audit.list_receipts() == []
 
 
@@ -371,9 +380,7 @@ def test_validation_failure_triggers_one_bounded_escalation():
 
 
 def test_grounding_failure_triggers_one_bounded_escalation():
-    bad = good_draft_json(
-        citation="fabricated#7::Lubricate with one spray of approved turbine oil"
-    )
+    bad = good_draft_json(chunk_id="fabricated#7")
     cheap = FakeLLM([bad, bad])  # draft fails grounding; repair fails again
     strong = strong_fake([good_draft_json()])
     response = run2([make_chunk(score=0.80)], cheap, strong)
@@ -385,17 +392,43 @@ def test_grounding_failure_triggers_one_bounded_escalation():
     assert m.model_calls == 3
 
 
-def test_strong_model_failure_terminates_safely():
+def test_strong_failure_during_corrective_ladder_is_infrastructure():
+    """Cheap produced (invalid) output, but the corrective escalation died
+    provider-side and nothing later completed the turn — that is NOT a
+    content refusal. Typed error, exactly one strong attempt, budget held."""
+    from app.schemas import ChatRequest
+
     cheap = FakeLLM(["not json", "still not json"])
     strong = FailingLLM(model=settings.strong_model)
-    response = run2([make_chunk(score=0.80)], cheap, strong)
-    assert response.status == "refused"
-    assert response.answer_markdown == REFUSAL_TEXT
-    assert len(strong.calls) == 1  # exactly one attempt, no retry loop
-    m = response.metering
-    assert m.escalated is True
-    assert m.escalation_reason == "schema_violation"
-    assert m.model_calls == 3  # attempts count against the budget
+    pipeline = Pipeline(
+        retriever=FakeRetriever([make_chunk(score=0.80)]),
+        llm_client=cheap,
+        strong_llm_client=strong,
+    )
+    with pytest.raises(llm_module.ModelProviderUnavailable, match="corrective ladder"):
+        pipeline.run(ChatRequest(session_id="s1", message="Why does the X200 overheat?"))
+    assert len(cheap.calls) == 2 and len(strong.calls) == 1  # 3 attempts, no retry loop
+
+
+def test_required_weak_retrieval_escalation_outage_is_infrastructure():
+    """Codex P2 regression: the retrieval score sits in the escalation band,
+    the cheap tier produced a perfectly valid grounded draft, and the
+    REQUIRED strong-tier check died provider-side. The routing policy's
+    required attempt never completed, so the cheap draft is not final
+    authority — typed infrastructure error (503 at the HTTP layer), never
+    status=answered."""
+    from app.schemas import ChatRequest
+
+    cheap = FakeLLM([good_draft_json()])
+    strong = FailingLLM(model=settings.strong_model)
+    pipeline = Pipeline(
+        retriever=FakeRetriever([make_chunk(score=BAND_SCORE)]),
+        llm_client=cheap,
+        strong_llm_client=strong,
+    )
+    with pytest.raises(llm_module.ModelProviderUnavailable, match="corrective ladder"):
+        pipeline.run(ChatRequest(session_id="s1", message="Why does the X200 overheat?"))
+    assert len(cheap.calls) == 1 and len(strong.calls) == 1  # no retry loop
 
 
 def test_cheap_provider_failure_falls_back_to_strong_once():
@@ -413,20 +446,38 @@ def test_cheap_provider_failure_falls_back_to_strong_once():
     assert m.model_calls == 2
 
 
-def test_both_tiers_failing_refuses_without_raising():
-    response = run2(
-        [make_chunk(score=0.80)],
-        FailingLLM(),
-        FailingLLM(model=settings.strong_model),
+def test_both_tiers_failing_raises_typed_infrastructure_error():
+    """No draft ever existed, so this is NOT a content refusal: the bounded
+    fallback exhausts both tiers and raises ModelProviderUnavailable, which
+    /chat maps to a structured 503. Exactly one attempt per tier."""
+    from app.schemas import ChatRequest
+
+    cheap = FailingLLM()
+    strong = FailingLLM(model=settings.strong_model)
+    pipeline = Pipeline(
+        retriever=FakeRetriever([make_chunk(score=0.80)]),
+        llm_client=cheap,
+        strong_llm_client=strong,
     )
-    assert response.status == "refused"
-    assert response.metering.input_tokens == 0
-    assert response.metering.cost_usd_estimated == 0.0
+    with pytest.raises(llm_module.ModelProviderUnavailable, match="both model tiers"):
+        pipeline.run(ChatRequest(session_id="s1", message="Why does the X200 overheat?"))
+    assert len(cheap.calls) == 1 and len(strong.calls) == 1  # no retry loop
+
+
+def test_cheap_failure_without_fallback_raises_typed_infrastructure_error():
+    """Cheap tier down and no strong tier wired: same typed error, one attempt."""
+    from app.schemas import ChatRequest
+
+    cheap = FailingLLM()
+    pipeline = Pipeline(retriever=FakeRetriever([make_chunk(score=0.80)]), llm_client=cheap)
+    with pytest.raises(llm_module.ModelProviderUnavailable, match="no strong-tier fallback"):
+        pipeline.run(ChatRequest(session_id="s1", message="Why does the X200 overheat?"))
+    assert len(cheap.calls) == 1
 
 
 def test_missing_required_info_escalates_once():
     empty = json.loads(good_draft_json())
-    empty["citations"] = []
+    empty["claims"] = []
     cheap = FakeLLM([json.dumps(empty)])
     strong = strong_fake([good_draft_json()])
     response = run2([make_chunk(score=0.80)], cheap, strong)
@@ -437,9 +488,7 @@ def test_missing_required_info_escalates_once():
 
 
 def test_no_second_escalation_after_strong_grounding_failure():
-    bad = good_draft_json(
-        citation="fabricated#7::Lubricate with one spray of approved turbine oil"
-    )
+    bad = good_draft_json(chunk_id="fabricated#7")
     cheap = FakeLLM([bad])
     strong = strong_fake([bad, bad])  # escalated draft + one repair, both bad
     response = run2([make_chunk(score=BAND_SCORE)], cheap, strong)

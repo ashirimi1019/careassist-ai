@@ -1,31 +1,58 @@
 """Grounding verification — the hard gate between a model draft and an answer.
 
-Pure functions, no model in the path. A draft passes only if:
+STRICTLY EXTRACTIVE, pure functions, no model in the path. The draft's answer
+is a list of GroundedClaim entries, and a claim IS its quote — there is no
+free-form text field at all.
 
-1. Every citation names a chunk_id present in the retrieved set (unknown IDs
-   fail closed).
-2. Every citation carries a quote that is a verbatim substring of that chunk's
-   text (whitespace-run-insensitive: the words must appear, in order,
-   character-for-character apart from whitespace collapsing).
-3. Every numeral in answer_markdown appears in a retrieved chunk or a tool
-   result — a number the corpus never stated cannot be shipped.
+The contract: **a model-authored factual claim may reproduce exactly one
+complete retrieved chunk body.** The retrieval layer already segments the KB
+deterministically — every `## ` section is one chunk — so the retrieved
+chunk's stored text IS the evidence unit. There is no sentence segmentation,
+no heuristic parsing, and no reconstruction of evidence text: the verifier
+compares against `chunk.text` exactly as retrieval stored it.
 
-Citation wire format: AssistantDraft.citations is list[str] per SPEC §4; each
-string must be "<chunk_id>::<verbatim quote>" so the model supplies both the
-source ID and the evidence span. Anything that does not parse fails closed.
+Per claim:
+
+1. chunk_id must name a chunk in the retrieved set (unknown IDs fail closed).
+2. quote must EQUAL that exact chunk's text, character-for-character
+   (whitespace included). Exact equality — no normalization, no substring,
+   no sentence splitting, no cropping of any kind. A cropped phrase
+   ("approved for pediatric surgery." cut out of "The X200 handpiece is not
+   approved for pediatric surgery."), an abbreviation-split fragment
+   ("Smith before using the handpiece."), or any rewritten variant (added or
+   dropped negation, reversed relations, swapped subject/object, substituted
+   verbs, altered numbers, normalized whitespace) is not the chunk body and
+   cannot ship. Neither can text stitched together across parts of a chunk:
+   the verifier never synthesizes evidence text that does not literally
+   exist in the retrieved representation.
+3. quote must not be blank.
+4. Defense in depth: the quote must also be literally present in
+   `chunk.text`. Equality makes this logically redundant today; it is kept
+   as an explicit second gate so that any future change to the evidence
+   representation fails closed rather than silently widening the contract.
+
+Because the shipped model-authored text is exactly the verified chunk
+bodies, a numeral can appear in it only if the cited chunk literally
+contains it — an unrelated (or poisoned) chunk elsewhere in the retrieved
+set authorizes nothing. Deterministic Python templates (the warranty
+sentence) are appended after this gate and carry their numerals from typed
+tool results.
+
+What this contract does and does not claim: model-authored factual output
+may only reproduce complete retrieved chunk bodies. It is NOT semantic
+entailment — a model could still select a true-but-irrelevant chunk. Exact
+whole-chunk equality is the honest deterministic ceiling; the citation card
+in the UI shows the source document and heading alongside the quoted body.
+
+One failing claim fails the whole draft into the bounded
+repair/escalate/refuse ladder: the product ships binary answered/refused,
+never a partially-grounded answer.
 """
 
-import json
-import re
 from dataclasses import dataclass, field
-from typing import Any
 
 from app.retrieval import ScoredChunk
 from app.schemas import AssistantDraft, Citation
-
-CITATION_SEPARATOR = "::"
-
-_NUMERAL_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
 @dataclass
@@ -35,59 +62,38 @@ class GroundingResult:
     citations: list[Citation] = field(default_factory=list)
 
 
-def _normalize_ws(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _numerals(text: str) -> set[str]:
-    # Trailing sentence punctuation is not part of the number.
-    return {m.rstrip(".,") for m in _NUMERAL_RE.findall(text)}
-
-
-def _numeral_variants(tokens: set[str]) -> set[str]:
-    return tokens | {t.replace(",", "") for t in tokens}
-
-
-def parse_citation(raw: str) -> tuple[str, str] | None:
-    """Split '<chunk_id>::<quote>' into its parts; None if malformed."""
-    if CITATION_SEPARATOR not in raw:
-        return None
-    chunk_id, quote = raw.split(CITATION_SEPARATOR, 1)
-    chunk_id, quote = chunk_id.strip(), quote.strip()
-    if not chunk_id or not quote:
-        return None
-    return chunk_id, quote
-
-
-def verify(
-    draft: AssistantDraft,
-    retrieved: list[ScoredChunk],
-    tool_results: list[Any] | None = None,
-) -> GroundingResult:
+def verify(draft: AssistantDraft, retrieved: list[ScoredChunk]) -> GroundingResult:
     by_id = {c.chunk_id: c for c in retrieved}
     errors: list[str] = []
     citations: list[Citation] = []
 
-    if not draft.citations:
-        errors.append("answer carries no citations; an answered draft needs at least one")
+    if not draft.claims:
+        errors.append("draft carries no grounded claims; an answer needs at least one")
 
-    for raw in draft.citations:
-        parsed = parse_citation(raw)
-        if parsed is None:
-            errors.append(
-                f"malformed citation {raw!r}: expected '<chunk_id>::<verbatim quote>'"
-            )
-            continue
-        chunk_id, quote = parsed
-        chunk = by_id.get(chunk_id)
+    for i, claim in enumerate(draft.claims):
+        label = f"claim {i + 1}"
+        chunk = by_id.get(claim.chunk_id)
         if chunk is None:
             errors.append(
-                f"citation names chunk_id {chunk_id!r} which is not in the retrieved set"
+                f"{label} cites chunk_id {claim.chunk_id!r} which is not in the retrieved set"
             )
             continue
-        if _normalize_ws(quote) not in _normalize_ws(chunk.text):
+        if not claim.quote.strip():
+            errors.append(f"{label}: quote is blank")
+            continue
+        if claim.quote != chunk.text:
             errors.append(
-                f"citation quote for {chunk_id!r} is not a verbatim substring of that chunk"
+                f"{label}: quote is not the complete evidence body of chunk "
+                f"{claim.chunk_id!r} (copy that document's ENTIRE text "
+                "character-for-character, whitespace included — do not crop, "
+                "trim, rewrite, reorder, or paraphrase it)"
+            )
+            continue
+        if claim.quote not in chunk.text:
+            # Unreachable while the contract is exact equality; retained as an
+            # explicit fail-closed gate for any future representation change.
+            errors.append(
+                f"{label}: quote is not literally present in chunk {claim.chunk_id!r}"
             )
             continue
         citations.append(
@@ -95,22 +101,9 @@ def verify(
                 doc_id=chunk.doc_id,
                 heading=chunk.heading,
                 chunk_id=chunk.chunk_id,
-                quote=quote,
+                quote=claim.quote,
                 score=chunk.score,
             )
         )
-
-    sources = [c.text for c in retrieved] + [
-        json.dumps(r, default=str) for r in (tool_results or [])
-    ]
-    allowed = _numeral_variants(
-        set().union(*(_numerals(s) for s in sources)) if sources else set()
-    )
-    for numeral in sorted(_numerals(draft.answer_markdown)):
-        if numeral not in allowed and numeral.replace(",", "") not in allowed:
-            errors.append(
-                f"answer contains numeral {numeral!r} that appears in neither a "
-                "retrieved chunk nor a tool result"
-            )
 
     return GroundingResult(ok=not errors, errors=errors, citations=citations)

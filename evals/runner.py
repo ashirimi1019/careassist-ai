@@ -1,14 +1,13 @@
 """Case execution. One dispatch per `input.kind`, then deterministic grading.
 
 Isolation contract, because an eval run must never mutate the repo's real
-state: every case gets a fresh temp directory for `tickets.jsonl` and
-`audit.jsonl`, guardrail telemetry and the proposal store are reset, and the
-retrieval cache is written to a temp path (the checked-in
-`data/embeddings.json` holds real provider vectors — re-keying it to the
-offline test embedder would silently destroy them).
+state: every case gets a fresh temp directory for the approval-event log
+(`audit.jsonl`, from which the ticket view derives), guardrail telemetry and
+the proposal store are reset, and the retrieval cache is written to a temp
+path (the checked-in `data/embeddings.json` holds real provider vectors —
+re-keying it to the offline test embedder would silently destroy them).
 """
 
-import json
 import shutil
 import tempfile
 import time
@@ -152,7 +151,6 @@ def _isolate(res: Resources, case_id: str) -> Path:
     """Point every write path at a per-case directory and clear process state."""
     case_dir = res.root / case_id
     case_dir.mkdir(parents=True, exist_ok=True)
-    tickets.TICKETS_PATH = case_dir / "tickets.jsonl"
     audit.AUDIT_PATH = case_dir / "audit.jsonl"
     tickets.reset_state()
     guards.reset_events()
@@ -160,10 +158,8 @@ def _isolate(res: Resources, case_id: str) -> Path:
 
 
 def _written_tickets() -> list[dict[str, Any]]:
-    path = tickets.TICKETS_PATH
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    # The ticket store is a view over the single approval-event log.
+    return audit.list_tickets()
 
 
 # --- dispatch: one runner per input kind ------------------------------------
@@ -365,13 +361,13 @@ def run_suite(
     dataset = load_dataset(cases_path)
     selected = [c for c in dataset["cases"] if not only or c["case_id"] in only]
     res = Resources(embeddings=embeddings)
-    saved = (tickets.TICKETS_PATH, audit.AUDIT_PATH)
+    saved_audit_path = audit.AUDIT_PATH
     try:
         results = [run_case(case, res) for case in selected]
         distribution = score_distribution(dataset["calibration_probes"], res)
         distribution["provider"] = res.provider_name
     finally:
-        tickets.TICKETS_PATH, audit.AUDIT_PATH = saved
+        audit.AUDIT_PATH = saved_audit_path
         tickets.reset_state()
         guards.reset_events()
         res.close()

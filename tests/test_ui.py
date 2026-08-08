@@ -13,7 +13,6 @@ Two kinds of assertion here, deliberately:
    wires approval into rendering.
 """
 
-import json
 import re
 
 import pytest
@@ -36,7 +35,6 @@ from app.tools import tickets
 @pytest.fixture(autouse=True)
 def isolated_stores(tmp_path, monkeypatch):
     tickets.reset_state()
-    monkeypatch.setattr(tickets, "TICKETS_PATH", tmp_path / "tickets.jsonl")
     monkeypatch.setattr(audit, "AUDIT_PATH", tmp_path / "audit.jsonl")
     yield
     tickets.reset_state()
@@ -340,7 +338,7 @@ def test_chat_then_approve_is_two_requests_and_only_the_second_writes(monkeypatc
     proposal = chat.json()["proposal"]
     assert chat.json()["status"] == "awaiting_approval"
     # Everything the UI needs to draw the card, and nothing written yet.
-    assert not tickets.TICKETS_PATH.exists()
+    assert audit.list_tickets() == []
     assert client.get("/audit").json() == []
 
     approved = client.post(
@@ -354,9 +352,9 @@ def test_chat_then_approve_is_two_requests_and_only_the_second_writes(monkeypatc
     assert approved.status_code == 200
     receipt = approved.json()
     assert receipt["ticket_id"].startswith("TKT-")
-    assert receipt["actor"] == "support_agent"
-    written = [json.loads(line) for line in tickets.TICKETS_PATH.read_text().splitlines()]
-    assert len(written) == 1
+    # The wire approver is not identity; the server records its own label.
+    assert receipt["actor"] == tickets.DEMO_ACTOR
+    assert len(audit.list_tickets()) == 1
     assert [r["receipt_id"] for r in client.get("/audit").json()] == [receipt["receipt_id"]]
 
 
@@ -367,5 +365,5 @@ def test_rejected_proposal_leaves_no_trace(monkeypatch):
     monkeypatch.setattr(main, "get_pipeline", lambda: StubPipeline())
     client = TestClient(app)
     client.post("/chat", json={"session_id": "ui-test", "message": "Open a ticket for DEV-1001"})
-    assert not tickets.TICKETS_PATH.exists()
+    assert audit.list_tickets() == []
     assert client.get("/audit").json() == []

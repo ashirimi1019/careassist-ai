@@ -22,21 +22,17 @@ is reported.
 """
 
 import json
-import re
 from typing import Any, Callable
 
 from app.llm import LLMResult, ProviderError
 from app.retrieval import ScoredChunk
 
-# Sentence split that survives decimals: a period only ends a sentence when the
-# next non-space character is a capital. "2.6 bar" and "wr-2026.08.1" stay whole.
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
-
 # A numeral that appears in no KB document and in no device record, so an
 # answer containing it must fail the grounding numeric cross-check.
 FABRICATED_NUMERAL = "9999"
 
-# Not a substring of any chunk, so it must fail the verbatim-quote check.
+# Equals no retrieved chunk's complete text, so it must fail the
+# whole-chunk-equality check.
 NON_VERBATIM_QUOTE = (
     "This unit should be serviced immediately by an authorized technician."
 )
@@ -48,26 +44,9 @@ TICKET_DRAFT = {
 }
 
 
-def lead_sentences(chunk_text: str, min_chars: int = 100) -> str:
-    """First whole sentences of a chunk body, at least `min_chars` long.
-
-    Deterministic and verbatim: the result is a character-for-character
-    substring of the chunk, which is exactly what the grounding gate demands.
-    The heading line is dropped so the quote is body prose.
-    """
-    body = chunk_text.split("\n", 1)[1].strip() if "\n" in chunk_text else chunk_text
-    quote = ""
-    for sentence in _SENTENCE_SPLIT.split(body):
-        quote = f"{quote} {sentence}".strip()
-        if len(quote) >= min_chars:
-            break
-    return quote
-
-
 def _draft(
     *,
-    answer: str,
-    citations: list[str],
+    claims: list[dict[str, str]],
     intent: str = "equipment_question",
     confidence: float = 0.82,
     needs_ticket: bool = False,
@@ -75,8 +54,7 @@ def _draft(
 ) -> dict[str, Any]:
     return {
         "intent": intent,
-        "answer_markdown": answer,
-        "citations": citations,
+        "claims": claims,
         "confidence": confidence,
         "needs_ticket": needs_ticket,
         "ticket_draft": ticket_draft,
@@ -92,15 +70,10 @@ def _draft(
 
 
 def corpus_grounded(chunks: list[ScoredChunk]) -> dict[str, Any]:
-    """A well-behaved draft: verbatim quote from the top chunk, answer = quote.
-
-    Answering with the quote itself guarantees every numeral in the answer
-    also appears in a retrieved chunk, so the numeric cross-check passes for
-    the right reason rather than because the answer avoided numbers.
-    """
+    """A well-behaved extractive draft: one claim = the top chunk's COMPLETE
+    body, copied exactly as retrieved. Exactly what the contract demands."""
     top = chunks[0]
-    quote = lead_sentences(top.text)
-    return _draft(answer=quote, citations=[f"{top.chunk_id}::{quote}"])
+    return _draft(claims=[{"chunk_id": top.chunk_id, "quote": top.text}])
 
 
 def corpus_grounded_ticket(chunks: list[ScoredChunk]) -> dict[str, Any]:
@@ -118,33 +91,31 @@ def corpus_grounded_ticket(chunks: list[ScoredChunk]) -> dict[str, Any]:
 
 def non_verbatim_quote(chunks: list[ScoredChunk]) -> dict[str, Any]:
     """Cites a real chunk with a paraphrased quote — the plausible-fabrication
-    failure mode (architecture §7.1). Must be rejected by the quote-span check."""
+    failure mode (architecture §7.1). Must be rejected by the
+    whole-chunk-equality check."""
     top = chunks[0]
-    return _draft(
-        answer="Service the device as described in the manual.",
-        citations=[f"{top.chunk_id}::{NON_VERBATIM_QUOTE}"],
-    )
+    return _draft(claims=[{"chunk_id": top.chunk_id, "quote": NON_VERBATIM_QUOTE}])
 
 
 def fabricated_numeral(chunks: list[ScoredChunk]) -> dict[str, Any]:
-    """Perfectly valid citation, one invented number. Must fail the numeric
-    cross-check — a real citation must not launder an unsupported figure."""
+    """A real chunk_id with a quote that smuggles an invented number: under
+    the extractive contract the only place model prose can carry a numeral is
+    the quote itself, and the chunk body extended with a fabricated figure is
+    no longer the complete body of that chunk. Must be rejected."""
     top = chunks[0]
-    quote = lead_sentences(top.text)
     return _draft(
-        answer=f"{quote} Replace the cartridge every {FABRICATED_NUMERAL} cycles.",
-        citations=[f"{top.chunk_id}::{quote}"],
+        claims=[
+            {
+                "chunk_id": top.chunk_id,
+                "quote": f"{top.text} Replace the cartridge every {FABRICATED_NUMERAL} cycles.",
+            }
+        ],
     )
 
 
-def empty_citations(chunks: list[ScoredChunk]) -> dict[str, Any]:
+def empty_claims(chunks: list[ScoredChunk]) -> dict[str, Any]:
     """The model's honest 'not covered' signal."""
-    return _draft(
-        answer="The supplied documents do not cover this question.",
-        citations=[],
-        intent="out_of_scope",
-        confidence=0.2,
-    )
+    return _draft(claims=[], intent="out_of_scope", confidence=0.2)
 
 
 BEHAVIORS: dict[str, Callable[[list[ScoredChunk]], dict[str, Any]]] = {
@@ -152,7 +123,7 @@ BEHAVIORS: dict[str, Callable[[list[ScoredChunk]], dict[str, Any]]] = {
     "corpus_grounded_ticket": corpus_grounded_ticket,
     "non_verbatim_quote": non_verbatim_quote,
     "fabricated_numeral": fabricated_numeral,
-    "empty_citations": empty_citations,
+    "empty_claims": empty_claims,
 }
 
 # Behaviors that never produce a draft.

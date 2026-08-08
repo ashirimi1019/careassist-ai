@@ -153,9 +153,10 @@
 <header>
   <h1>CareAssist AI <span class="pill">demo ui</span></h1>
   <p class="sub">
-    Dental technical-support copilot. Every number in an answer comes from a Python
-    function, every citation carries a verbatim quote, and no model call can write:
-    a ticket exists only after an explicit second request to <code>/approve</code>.
+    Dental technical-support copilot. Factual output comes from verified retrieved
+    evidence or deterministic Python tool results, every citation carries a verbatim
+    quote, and no model call can write: a ticket exists only after an explicit
+    second request to <code>/approve</code>.
   </p>
   <nav>
     <a href="/docs">/docs</a><a href="/audit">/audit</a><a href="/healthz">/healthz</a>
@@ -182,9 +183,12 @@
 <script>
 "use strict";
 
-// The approver is a fixed role for this build: there is no auth layer (out of
-// scope), and the server records whatever string it is given verbatim.
-var APPROVER = "support_agent";
+// Ignored compatibility field: ApprovalRequest requires `approver` on the
+// wire, but there is no auth layer (out of scope), so the server discards
+// this string for identity and records its own honest label
+// ("unauthenticated_demo_approver") in the ticket and receipt. The value
+// below is never displayed as an approver.
+var APPROVER = "ignored-compat-field";
 var SESSION_ID = "ui-" + Math.random().toString(36).slice(2, 10);
 var CHAT_STATES = ["answered", "refused", "awaiting_approval"];
 
@@ -351,7 +355,7 @@ function renderProposal(turn, proposal) {
   actions.appendChild(el(
     "span",
     "note",
-    "approver: " + APPROVER + " — the server verifies an HMAC token it minted itself."
+    "no authentication: the audit actor is recorded as unauthenticated_demo_approver — the server verifies an HMAC token it minted itself."
   ));
   card.appendChild(actions);
   body(turn).appendChild(card);
@@ -477,11 +481,19 @@ function approveProposal(turn) {
     .then(function (response) {
       return readBody(response).then(function (data) {
         if (!response.ok) {
+          // 403 = rejected before any write attempt (server guarantees zero
+          // writes on that path). Anything else = the approval did not
+          // complete; the server recorded nothing as executed, so retrying
+          // the same token is safe and a completed approval replays as 403.
+          var outcome = response.status === 403
+            ? "rejected — this request wrote nothing."
+            : "did not complete — no ticket was confirmed; retrying is safe.";
           appendErrorBox(
             turn,
-            "HTTP " + response.status + " from /approve — nothing was written.\n" + detailText(data)
+            "HTTP " + response.status + " from /approve — " + outcome + "\n" + detailText(data)
           );
-          setState(turn, "error", "approval rejected");
+          setState(turn, "error", "approval failed");
+          if (response.status !== 403) setButtonsDisabled(turn, false); // retry is safe
           return;
         }
         if (!looksLikeReceipt(data)) {

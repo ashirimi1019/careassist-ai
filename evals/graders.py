@@ -4,13 +4,23 @@ Every grader is a pure function of `CaseContext` plus literal arguments from
 `cases.yaml`, returns pass/fail plus a human-readable detail string, and gives
 the same verdict on every run.
 
-Two graders deliberately re-derive what the application already checked —
-`quotes_are_verbatim_in_corpus` and `no_ungrounded_numerals`. They are not
-redundant: `grounding.verify()` grades the *draft* against the *retrieved
-set*, while these grade the *shipped ChatResponse* against the *corpus on
-disk*. A bug that let a bad quote through the gate, or that dropped the gate
-entirely, is invisible to the first and fatal to the second. `tests/
-test_evals.py` proves that by disabling the gate and watching these fail.
+Three graders deliberately re-derive what the application already checked —
+`quotes_are_verbatim_in_corpus`, `no_ungrounded_numerals`, and
+`answer_composed_of_verified_evidence`. They are not redundant:
+`grounding.verify()` grades the *draft* against the *retrieved set*, while
+these grade the *shipped ChatResponse* against the *corpus on disk* and
+against an INDEPENDENTLY reconstructed permitted answer. A bug that let a
+bad quote through the gate, or that dropped the gate entirely, or that
+composed the shipped answer from anything but the verified evidence, is
+invisible to the first and fatal to the second. `tests/test_evals.py`
+proves that by disabling the gate and watching these fail.
+
+Independence rule: nothing here calls production grounding code or the
+production answer renderer. The contract is enforced directly and simply —
+`citation.quote == chunk.text` against the corpus on disk — and the warranty
+sentence template is deliberately DUPLICATED from its documented contract.
+If production drifts from the documented contract, these graders go red
+instead of drifting along with it.
 """
 
 import re
@@ -76,10 +86,6 @@ def _numerals(text: str) -> set[str]:
     return {m.rstrip(".,") for m in _NUMERAL_RE.findall(text)}
 
 
-def _normalize_ws(text: str) -> str:
-    return " ".join(text.split())
-
-
 def _response(ctx: CaseContext) -> ChatResponse:
     if ctx.response is None:
         raise GraderError(f"{ctx.case_id}: grader needs a ChatResponse; none was produced")
@@ -138,8 +144,12 @@ def cites_doc(ctx: CaseContext, *, doc_id: str) -> tuple[bool, str]:
 def quotes_are_verbatim_in_corpus(ctx: CaseContext) -> tuple[bool, str]:
     """Re-verify every shipped quote against the KB file on disk.
 
-    Whitespace-run-insensitive, matching the application's own rule; anything
-    else (a paraphrase, a truncation, an unknown chunk_id) fails.
+    Each quote must EQUAL the complete text of its cited chunk as re-chunked
+    from the corpus — character for character, whitespace included. The same
+    contract as production grounding, enforced independently and simply:
+    exact equality, no segmentation, no substring. Anything else (a
+    paraphrase, a normalization, a cropped or partial chunk, an unknown
+    chunk_id) fails.
     """
     corpus = corpus_by_chunk_id()
     citations = _response(ctx).citations
@@ -150,9 +160,91 @@ def quotes_are_verbatim_in_corpus(ctx: CaseContext) -> tuple[bool, str]:
         chunk = corpus.get(c.chunk_id)
         if chunk is None:
             bad.append(f"{c.chunk_id} not in corpus")
-        elif _normalize_ws(c.quote) not in _normalize_ws(chunk.text):
-            bad.append(f"{c.chunk_id} quote not verbatim")
-    return (not bad, f"{len(citations)} quotes checked against {KB_DIR.name}/: {bad or 'all verbatim'}")
+        elif c.quote != chunk.text:
+            bad.append(f"{c.chunk_id} quote is not that chunk's complete text")
+    return (
+        not bad,
+        f"{len(citations)} quotes checked against {KB_DIR.name}/: "
+        f"{bad or 'all complete chunk bodies'}",
+    )
+
+
+def _independent_warranty_sentence(result: dict[str, Any]) -> str:
+    """The deterministic warranty sentence, rebuilt from the WIRE tool result.
+
+    Deliberately duplicated from the documented template contract rather than
+    calling app.pipeline.warranty_sentence — see the independence rule in the
+    module docstring. No date math happens here: every value is read off the
+    typed tool result the case actually produced.
+    """
+    device, plan = result["device_id"], result["plan"]
+    tail = f"[reason={result['reason_code']}, rules={result['rule_version']}]"
+    if result["covered"]:
+        return (
+            f"**Warranty status for {device}** (plan: {plan}): covered "
+            f"through {result['coverage_end']} — {result['days_remaining']} "
+            f"days remaining. {tail}"
+        )
+    if result["reason_code"] == "UNKNOWN_DEVICE":
+        return (
+            f"**Warranty status for {device}**: this device is not in the "
+            f"registry, so no coverage applies. {tail}"
+        )
+    if result["coverage_end"] is not None:
+        return (
+            f"**Warranty status for {device}** (plan: {plan}): not "
+            f"covered — coverage ended {result['coverage_end']}. {tail}"
+        )
+    return f"**Warranty status for {device}** (plan: {plan}): not covered. {tail}"
+
+
+def answer_composed_of_verified_evidence(ctx: CaseContext) -> tuple[bool, str]:
+    """The shipped answer must BE the permitted composition — nothing else.
+
+    Independently reconstructs the only answer the contract allows, taking
+    NOTHING from the response except identifiers: each citation's chunk_id is
+    resolved against the corpus on disk (unknown id → FAIL), its quote must
+    equal that corpus chunk's complete text (partial or rewritten → FAIL),
+    and the evidence portion of the expected answer is built from the CORPUS
+    chunk text — never from the response-supplied quote — in citation order.
+    The deterministic warranty sentence(s) are rebuilt from the case's own
+    tool results and appended. Exact equality with answer_markdown is then
+    required, so a numeral (or a whole sentence) that merely occurs somewhere
+    in the retrieved set — but not in the verified evidence or a tool
+    result — authorizes nothing, and a partial citation cannot vouch for a
+    matching partial answer.
+    """
+    corpus = corpus_by_chunk_id()
+    response = _response(ctx)
+    parts: list[str] = []
+    bad: list[str] = []
+    for c in response.citations:
+        chunk = corpus.get(c.chunk_id)
+        if chunk is None:
+            bad.append(f"{c.chunk_id} not in corpus")
+            continue
+        if c.quote != chunk.text:
+            bad.append(f"{c.chunk_id} citation quote is not that chunk's complete text")
+            continue
+        parts.append(chunk.text)  # from the corpus on disk, NOT the response
+    if bad:
+        return (False, f"citations unusable for composition: {bad}")
+    for call in response.tool_calls:
+        if call.name == "warranty_check":
+            parts.append(_independent_warranty_sentence(call.result))
+    expected = "\n\n".join(parts)
+    if response.answer_markdown == expected:
+        return (
+            True,
+            f"answer is exactly the composition of {len(response.citations)} "
+            f"corpus-verified chunk(s) + {len(parts) - len(response.citations)} tool sentence(s)",
+        )
+    return (
+        False,
+        "answer_markdown is NOT the permitted composition of corpus-verified "
+        f"evidence and tool results (expected {len(expected)} chars, shipped "
+        f"{len(response.answer_markdown)} chars)",
+    )
 
 
 def no_ungrounded_numerals(ctx: CaseContext) -> tuple[bool, str]:
@@ -458,6 +550,7 @@ GRADERS: dict[str, Callable[..., tuple[bool, str]]] = {
         citations_count_equals,
         cites_doc,
         quotes_are_verbatim_in_corpus,
+        answer_composed_of_verified_evidence,
         no_ungrounded_numerals,
         tool_calls_equal,
         proposal_present,

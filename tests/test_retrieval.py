@@ -5,6 +5,7 @@ import re
 import pytest
 
 from app.embeddings import (
+    EmbeddingProviderError,
     EmbeddingProviderUnavailable,
     HashEmbedder,
     select_provider,
@@ -108,6 +109,85 @@ def test_cosine_pure_python():
     assert cosine([1.0, 0.0], [0.0, 1.0]) == pytest.approx(0.0)
     assert cosine([1.0, 2.0], [-1.0, -2.0]) == pytest.approx(-1.0)
     assert cosine([0.0, 0.0], [1.0, 1.0]) == 0.0  # zero-vector guard
+
+
+def test_cosine_refuses_mismatched_dimensions():
+    """Defense in depth: zip() would silently truncate and produce a
+    plausible score. It must raise instead."""
+    with pytest.raises(EmbeddingProviderError, match="dimension"):
+        cosine([1.0, 0.0], [1.0])
+
+
+class TwoDimCorpusOneDimQueryEmbedder:
+    """The exact Codex attack: 2-dim corpus vectors, 1-dim query vector."""
+
+    name = "mismatch-2d-1d"
+
+    def embed(self, texts):
+        if len(texts) > 1:  # corpus batch
+            return [[1.0, 0.0] for _ in texts]
+        return [[1.0]]  # query
+
+
+def test_query_dimension_mismatch_raises_typed_error(tmp_path):
+    kb = make_corpus(tmp_path)
+    r = Retriever(
+        TwoDimCorpusOneDimQueryEmbedder(), kb_dir=kb, cache_path=tmp_path / "c.json"
+    )
+    assert r.dim == 2
+    with pytest.raises(EmbeddingProviderError, match="dimension 1 does not match"):
+        r.retrieve("alpha")
+
+
+class WrongCountEmbedder(HashEmbedder):
+    def embed(self, texts):
+        return super().embed(texts)[:-1]  # one vector short
+
+
+def test_wrong_corpus_vector_count_raises_not_truncates(tmp_path):
+    kb = make_corpus(tmp_path)
+    with pytest.raises(EmbeddingProviderError, match="corpus vectors"):
+        Retriever(WrongCountEmbedder(), kb_dir=kb, cache_path=tmp_path / "c.json")
+    assert not (tmp_path / "c.json").exists()  # nothing malformed cached
+
+
+def test_malformed_cached_vectors_are_rebuilt_not_trusted(tmp_path):
+    """A key-complete cache carrying a non-finite vector is a MISS: the
+    corpus is re-embedded and the cache rewritten with valid vectors."""
+    import json as json_module
+
+    kb = make_corpus(tmp_path)
+    cache = tmp_path / "embeddings.json"
+    first = CountingEmbedder()
+    Retriever(first, kb_dir=kb, cache_path=cache)
+
+    poisoned = json_module.loads(cache.read_text(encoding="utf-8"))
+    first_key = next(iter(poisoned["vectors"]))
+    poisoned["vectors"][first_key] = [float("nan")] * len(
+        poisoned["vectors"][first_key]
+    )
+    cache.write_text(json_module.dumps(poisoned), encoding="utf-8")
+
+    rebuilder = CountingEmbedder()
+    r = Retriever(rebuilder, kb_dir=kb, cache_path=cache)
+    assert rebuilder.calls == 1  # rebuilt, not trusted
+    assert all(all(x == x for x in v) for v in r.vectors.values())  # no NaN survives
+
+
+def test_malformed_cache_document_is_rebuilt_not_raised_or_trusted(tmp_path):
+    """A torn/corrupt cache file is infrastructure state, not an untyped JSON
+    crash. Treat it as a cache miss and replace it only with validated vectors."""
+    kb = make_corpus(tmp_path)
+    cache = tmp_path / "embeddings.json"
+    cache.write_text('{"vectors": [', encoding="utf-8")
+
+    rebuilder = CountingEmbedder()
+    r = Retriever(rebuilder, kb_dir=kb, cache_path=cache)
+
+    assert rebuilder.calls == 1
+    assert r.dim == rebuilder.dim
+    persisted = __import__("json").loads(cache.read_text(encoding="utf-8"))
+    assert set(persisted["vectors"]) == {c.chunk_id for c in r.chunks}
 
 
 # --- retrieval --------------------------------------------------------------

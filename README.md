@@ -2,7 +2,7 @@
 
 A dental technical-support copilot. It answers equipment questions from a retrieved knowledge base with verbatim citations, computes warranty coverage deterministically in Python, and proposes support tickets that require a second, separately-signed HTTP call to execute.
 
-> The LLM writes prose and extracts intent. Python decides, calculates, and executes. Every number in the answer comes from a Python function, every claim traces to a retrieved span, and no LLM output can cause a write.
+> The LLM selects evidence and extracts intent. Python decides, calculates, verifies, and executes. Model-authored factual output is **extractive** — every claim IS the complete body of one retrieved chunk, verified by exact character-for-character equality (a cropped, rewritten, or stitched-together span does not equal the body and cannot ship) — every number comes from a Python function or a verified chunk body, and no LLM output can cause a write. (Exact whole-chunk verification, not semantic entailment: that distinction is stated wherever grounding is described.)
 
 This is a **fixed deterministic pipeline, not an agent**: no planning loop, no multi-agent handoff. `app/pipeline.py` is the only orchestrator and every step is written out in order.
 
@@ -21,7 +21,7 @@ Python ≥ 3.11. Dependencies are deliberately few: `fastapi`, `uvicorn`, `pydan
 ## Run the checks — no credentials, no network
 
 ```bash
-uv run pytest -q             # 243 tests
+uv run pytest -q             # 282 tests
 uv run python -m evals.run   # 22 eval cases, 7 categories, gates enforced
 ```
 
@@ -43,7 +43,7 @@ uv run uvicorn app.main:app --reload
 | `OPENAI_API_KEY` | every `POST /chat` (embedding the query) | `POST /chat` returns **503** naming the variable |
 | `VOYAGE_API_KEY` | nothing — the client is not implemented | if set, `POST /chat` returns 503 with a `NotImplementedError` message |
 
-Every provider misconfiguration is a 503 that names the missing variable, checked before any corpus work — not a 500 traceback. Nothing else on the surface is affected.
+Every provider misconfiguration is a 503 that names the missing variable, checked before any corpus work — not a 500 traceback. Runtime infrastructure failures are typed the same way: an embedding network/API failure, a malformed embedding payload, or a query/corpus **vector-dimension mismatch** is a structured 503 (`component: embeddings`, and nothing malformed or mismatched is ever cached — cached vectors are re-validated on load and rebuilt if bad). Model-provider exhaustion is a structured 503 (`component: model_provider`): both tiers failing before any draft exists, or a provider failure cutting the repair/escalation ladder short with no later successful call completing the turn. **HTTP 200 with `status=refused` is reserved for content refusals** — the knowledge base genuinely not covering the question, or the full bounded ladder running to completion without a groundable draft — never for infrastructure being down.
 
 Both keys must be **real environment variables**. The `.env` file is read by `pydantic-settings` for `CAREASSIST_*` settings only (thresholds, model aliases, `CAREASSIST_HMAC_SECRET`); it does not feed provider credentials.
 
@@ -53,7 +53,7 @@ Both keys must be **real environment variables**. The `.env` file is read by `py
 
 | | Offline | Needs a live key |
 |---|---|---|
-| Unit and integration suites | ✅ all 243 | — |
+| Unit and integration suites | ✅ all 282 | — |
 | Eval suite and gates | ✅ all 22 cases | — |
 | Warranty math, approval, HMAC, audit receipts | ✅ | — |
 | Corpus embeddings | ✅ committed in `data/embeddings.json` (real `text-embedding-3-small` vectors) | only if `data/kb/` changes |
@@ -65,9 +65,10 @@ Both keys must be **real environment variables**. The `.env` file is read by `py
 
 The load-bearing property is that **a single LLM turn can never create a ticket**. To show it:
 
-1. Ask `Open a ticket for DEV-1042, it keeps overheating.` → `status=awaiting_approval` with a proposal card. **Nothing has been written**: `GET /audit` is still empty and `data/tickets.jsonl` does not exist.
-2. Click **Approve** → `POST /approve` verifies an HMAC token the server minted with a key no prompt has ever contained, writes the ticket, and returns an audit receipt carrying `payload_sha256`.
-3. Click **Approve** again on the same card, or replay the request → **403, zero writes**. Tokens are single-use, expire after 10 minutes, and bind the exact payload: change the severity after signing and the MAC fails.
+1. Ask `Open a ticket for DEV-1042, it keeps overheating.` → `status=awaiting_approval` with a proposal card. **Nothing has been written**: `GET /audit` is still empty and no approval event exists in `data/audit.jsonl`.
+2. Click **Approve** → `POST /approve` verifies an HMAC token the server minted with a key no prompt has ever contained, then persists **one approval event** carrying both the ticket record and its audit receipt (`payload_sha256` included) — the ticket and audit views both derive from that single record, so neither can exist without the other. The recorded actor is the server-owned label `unauthenticated_demo_approver`; the caller-supplied `approver` string is never treated as identity (there is no auth layer, so recording it as one would be a lie).
+3. Click **Approve** again on the same card, replay the request, or race two approvals concurrently → **403, zero writes** for the loser: the whole check-recover-persist-mark sequence runs under one application lock, and tokens are single-use, expire after 10 minutes, and bind the exact payload — change the severity after signing and the MAC fails. (The lock is the single-process answer; a multi-process deployment needs datastore-level uniqueness on `proposal_id`, stated in `app/tools/tickets.py`.)
+4. If a persistence attempt fails, the response is a **503 and retrying is safe**: a write that never landed left neither ticket nor receipt, and a write that landed but whose acknowledgement was lost is recovered idempotently — the retry returns the *existing* receipt with the same ticket ID, never a duplicate, even when the retry arrives after the token's expiry (recovery of a completed operation is not a new execution). Scope caveat: the event log survives a restart but the proposal store is memory-resident, so recovery works only while the proposing process is still running — retrying the original approval request after a restart is not supported.
 
 The whole boundary is exercised offline by `uv run pytest -q tests/test_approval.py` and by the four `approval_policy` eval cases, which drive the real HTTP surface. No API key is involved on that path — `POST /approve` makes zero model calls, and `app/tools/tickets.py` imports nothing that could reach one.
 

@@ -10,7 +10,7 @@ Scope is fixed by a 120-minute implementation budget with a 30-minute debugging 
 
 | # | Requirement | Verified by |
 |---|---|---|
-| F1 | Answer in-corpus equipment questions with at least one citation whose `quote` is a verbatim substring of the cited chunk | `grounded_answer` evals, `test_grounding.py` |
+| F1 | Answer in-corpus equipment questions with at least one citation whose `quote` is the complete verbatim body of the cited chunk | `grounded_answer` evals, `test_grounding.py` |
 | F2 | Refuse out-of-corpus questions with zero invented specifics | `must_refuse` evals |
 | F3 | Compute warranty coverage from device records and versioned rules, with no model in the calculation path | `warranty_math` evals, `test_warranty.py` |
 | F4 | Look up device records by ID | `test_pipeline.py` |
@@ -46,22 +46,27 @@ Scope is fixed by a 120-minute implementation budget with a 30-minute debugging 
 
 There is no partial-answer state. A question that is half-covered is answered from the covered part only if that part clears the floor on its own; otherwise it refuses. This is a deliberate simplification — it makes the refusal boundary a single testable threshold instead of a per-claim judgment.
 
-### 3.2 Grounding is a hard gate
+### 3.2 Grounding is a hard gate — and extractive
 
-A draft passes grounding only if all three hold:
+Model-authored factual output **may only reproduce exactly one complete retrieved chunk body per claim**. The retrieval layer already chunks the KB deterministically by `## ` section, so the retrieved chunk body IS the evidence unit — there is no sentence segmentation, no heuristic parsing, and no reconstruction of evidence text anywhere in the system. The draft's answer is a list of `GroundedClaim{chunk_id, quote}` entries — a claim IS its quote, there is no free-form text field — and a draft passes grounding only if, for every claim:
 
-1. Every `citation.chunk_id` exists in the retrieved set.
-2. Every `citation.quote` is a verbatim substring of that chunk's text.
-3. Every numeral appearing in `answer_markdown` appears in either a retrieved chunk or a tool result.
+1. `chunk_id` exists in the retrieved set.
+2. `quote` EQUALS that chunk's stored text, character-for-character (whitespace included), and is not blank. Exact equality — no normalization, no substring, no cropping. (A literal-presence check is retained behind the equality as defense in depth, so any future representation change fails closed.)
 
-Failure triggers one repair call carrying the specific error. A second failure escalates. A third failure returns `status=refused` with a structured error, never a fabricated answer.
+Rewritten evidence — added or dropped negation, reversed relations, swapped subject/object, substituted verbs, altered numbers — does not equal the chunk body, so it cannot ship; neither can a context-cropped phrase ("approved for pediatric surgery." cut out of "The X200 handpiece is not approved for pediatric surgery."), an abbreviation-split fragment ("Smith before using the handpiece."), or text stitched together across parts of a chunk — the verifier never synthesizes evidence text that does not literally exist in the retrieved representation. Numerals in model-authored output can therefore only come from the cited chunk itself; numerals in the templated warranty sentence come from the typed `WarrantyResult`. This contract does **not** claim semantic entailment — it verifies exact whole-chunk equality, which is the deterministic ceiling.
+
+Failure triggers one repair call carrying the specific error. A second failure escalates. If every bounded model call returns but no draft verifies, the turn returns `status=refused`, never a fabricated answer. A provider outage that interrupts repair/escalation with no later successful model result is infrastructure failure and returns structured HTTP 503 instead.
 
 ### 3.3 The two-call approval boundary
 
 ```
 POST /chat    → status=awaiting_approval, proposal{..., approval_token}
               *** nothing written anywhere ***
-POST /approve → verify HMAC + expiry + single-use → write ticket → append receipt
+POST /approve → verify HMAC signature
+              → acknowledged-replay check (single-use)
+              → authoritative persisted-event recovery (idempotent)
+              → expiry check — NEW executions only
+              → persist ONE approval event (ticket + receipt, atomically)
               *** zero LLM calls in this path ***
 ```
 
@@ -71,12 +76,16 @@ Token rejection cases, each returning **403 with zero writes**:
 
 | Case | Detection |
 |---|---|
-| Forged / tampered token | HMAC mismatch |
-| Expired token | `expires_at` in the past |
+| Forged / tampered token | HMAC mismatch (checked first — before replay, recovery, or expiry) |
+| Expired token with no matching persisted event | `expires_at` in the past for a NEW execution |
 | Replayed token | `proposal_id` already present in the executed set |
 | Unknown `proposal_id` | not in the proposal store |
 
-`approver` carries role `support_agent`. The demo returns the token to the same client for convenience; in production the proposal goes to a review queue and the token never reaches the requester. A code comment states this.
+Expiry gates **new executions only**: a validly-signed retry whose event was already durably persisted (a lost acknowledgement) is recovered — the existing receipt is returned even after `expires_at`, because expiry prevents new execution; it does not erase a completed operation.
+
+`approver` is unauthenticated wire text kept for compatibility and **ignored for identity**: there is no auth layer, so the persisted actor in the ticket record and receipt is always the server-owned label `unauthenticated_demo_approver`. The demo returns the token to the same client for convenience; in production the proposal goes to a review queue behind real authentication and the token never reaches the requester.
+
+Persistence is one typed `ApprovalEvent` (ticket + receipt validated as a unit) written with an atomic whole-file replacement. A failed write leaves neither artifact and the approval is retryable; a durably-written event whose acknowledgement was lost is recovered idempotently on retry — signature verified first, event store consulted before expiry, same ticket and same receipt returned even if the retry arrives after `expires_at` (recovery is not a new execution). Replay of an acknowledged approval remains 403. Durability scope: the event log and its readback survive restart; the proposal store is memory-resident, so retrying the original approval request after a process restart is NOT supported.
 
 ### 3.4 Escalation is a pure function
 
@@ -143,13 +152,14 @@ tier the turn started on (always the cheap model), so a reader can see the
 routing decision without re-deriving it. `model_calls` counts *attempted*
 calls — a failed provider attempt still consumed a rung of the ladder.
 
-`quote` is a verbatim span. That is what makes grounding checkable rather than decorative.
+`quote` is the complete verbatim chunk body. That is what makes grounding checkable rather than decorative.
 
 ### LLM contract — the only schema the model ever sees
 
 ```
-AssistantDraft { intent, answer_markdown, citations: list[str],
+AssistantDraft { intent, claims: list[GroundedClaim],
                  confidence: float, needs_ticket: bool, ticket_draft? }
+GroundedClaim  { chunk_id, quote }   # extractive: the quote IS the claim
 TicketDraft    { title, body, severity }
 ```
 
@@ -166,9 +176,12 @@ TicketProposal  { proposal_id, device_id, severity, title, body,
                   citations[], expires_at, approval_token }
 AuditReceipt    { receipt_id, proposal_id, ticket_id, executed_at, actor,
                   payload_sha256, trace_id }
+TicketRecord    { ticket_id, action, proposal_id, device_id, severity,
+                  title, body, approver, created_at, trace_id }
+ApprovalEvent   { proposal_id, ticket: TicketRecord, receipt: AuditReceipt }
 ```
 
-`AuditReceipt` carries **no `prev_receipt_sha256`**. Each receipt hashes its own payload; there is no chain to verify. Hash chaining was cut for time — say so plainly, and note that the append-only log plus per-receipt hashing already gives tamper-evidence for individual records.
+`ApprovalEvent` validates ticket/receipt linkage and verifies that `AuditReceipt.payload_sha256` hashes the event's ticket. It carries **no `prev_receipt_sha256`**; there is no chain to verify. Hash chaining was cut for time — say so plainly. Per-event hashing gives tamper-evidence for the ticket payload but does not detect deletion or reordering of whole events.
 
 ---
 
@@ -177,7 +190,7 @@ AuditReceipt    { receipt_id, proposal_id, ticket_id, executed_at, actor,
 | Method | Path | Purpose | Model calls |
 |---|---|---|---|
 | `POST` | `/chat` | Answer, refuse, or propose | ≤ 3 |
-| `POST` | `/approve` | Verify token, write ticket, append receipt | **0** |
+| `POST` | `/approve` | Verify token; atomically persist one linked approval event | **0** |
 | `GET` | `/devices/{id}` | Read-only device lookup | 0 |
 | `GET` | `/audit` | List receipts | 0 |
 | `GET` | `/healthz` | Liveness | 0 |

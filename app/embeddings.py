@@ -12,16 +12,27 @@ tests only and is never selected at runtime.
 """
 
 import hashlib
+import math
 import os
 import re
 from collections.abc import Mapping
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
 
 class EmbeddingProviderUnavailable(RuntimeError):
-    """No usable embedding credential in the environment."""
+    """No usable embedding credential in the environment. Configuration."""
+
+
+class EmbeddingProviderError(RuntimeError):
+    """Embedding infrastructure failure at request time: network error,
+    non-2xx API response, or a malformed/inconsistent response payload.
+
+    Deliberately distinct from EmbeddingProviderUnavailable (a missing key is
+    an operator problem; this is a runtime one) and NEVER folded into a
+    content refusal: /chat maps it to a structured HTTP 503. Raised BEFORE
+    any vector is returned, so nothing malformed can reach the disk cache."""
 
 
 class EmbeddingProvider(Protocol):
@@ -86,15 +97,59 @@ class OpenAIEmbedder:
         self.name = f"openai/{self._MODEL}"
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        with httpx.Client(transport=self._transport, timeout=30.0) as client:
-            response = client.post(
-                self._URL,
-                headers={"Authorization": f"Bearer {self._api_key}"},
-                json={"model": self._MODEL, "input": texts},
+        try:
+            with httpx.Client(transport=self._transport, timeout=30.0) as client:
+                response = client.post(
+                    self._URL,
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    json={"model": self._MODEL, "input": texts},
+                )
+        except httpx.HTTPError as exc:  # timeouts, connection loss, protocol errors
+            raise EmbeddingProviderError(
+                f"embedding request failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        if response.status_code != 200:
+            raise EmbeddingProviderError(
+                f"embedding API returned HTTP {response.status_code}"
             )
-        response.raise_for_status()
+        return _validated_vectors(response, expected=len(texts))
+
+
+def _validated_vectors(response: httpx.Response, expected: int) -> list[list[float]]:
+    """Parse and validate an embeddings response; raise rather than return
+    anything malformed. Every check here exists so a bad payload can never be
+    ranked against or written into the disk cache."""
+    try:
         data = response.json()["data"]
-        return [item["embedding"] for item in sorted(data, key=lambda d: d["index"])]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise EmbeddingProviderError(f"embedding response is not valid JSON with a 'data' list: {exc}") from exc
+    if not isinstance(data, list) or len(data) != expected:
+        got = len(data) if isinstance(data, list) else type(data).__name__
+        raise EmbeddingProviderError(f"expected {expected} embeddings, got {got}")
+
+    by_index: dict[int, list[Any]] = {}
+    for item in data:
+        if not isinstance(item, dict):
+            raise EmbeddingProviderError("embedding entry is not an object")
+        index, vector = item.get("index"), item.get("embedding")
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise EmbeddingProviderError(f"embedding entry has non-integer index {index!r}")
+        if index in by_index or not 0 <= index < expected:
+            raise EmbeddingProviderError(f"embedding indices are not exactly 0..{expected - 1}")
+        if not isinstance(vector, list) or not vector:
+            raise EmbeddingProviderError(f"embedding at index {index} is not a non-empty list")
+        by_index[index] = vector
+
+    dims = {len(v) for v in by_index.values()}
+    if len(dims) != 1:
+        raise EmbeddingProviderError(f"inconsistent embedding dimensions: {sorted(dims)}")
+    for index, vector in by_index.items():
+        for value in vector:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise EmbeddingProviderError(
+                    f"embedding at index {index} contains a non-finite or non-numeric value"
+                )
+    return [by_index[i] for i in range(expected)]
 
 
 def select_provider(env: Mapping[str, str] | None = None) -> EmbeddingProvider:

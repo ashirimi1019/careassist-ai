@@ -10,7 +10,7 @@ import json
 import httpx
 import pytest
 
-from app.embeddings import OpenAIEmbedder, select_provider
+from app.embeddings import EmbeddingProviderError, OpenAIEmbedder, select_provider
 
 
 def make_transport(captured: list[httpx.Request], vectors: dict[int, list[float]]):
@@ -53,13 +53,85 @@ def test_embed_returns_vectors_in_input_order():
     assert embedder.embed(["a", "b", "c"]) == [vectors[0], vectors[1], vectors[2]]
 
 
-def test_embed_raises_on_http_error():
-    transport = httpx.MockTransport(
+def _embedder(handler) -> OpenAIEmbedder:
+    return OpenAIEmbedder(api_key="sk-test", transport=httpx.MockTransport(handler))
+
+
+def test_non_2xx_response_is_a_typed_provider_error():
+    embedder = _embedder(
         lambda request: httpx.Response(401, json={"error": {"message": "bad key"}})
     )
-    embedder = OpenAIEmbedder(api_key="sk-bad", transport=transport)
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(EmbeddingProviderError, match="HTTP 401"):
         embedder.embed(["alpha"])
+
+
+def test_connection_failure_is_a_typed_provider_error():
+    def refuse(request):
+        raise httpx.ConnectError("connection refused")
+
+    with pytest.raises(EmbeddingProviderError, match="ConnectError"):
+        _embedder(refuse).embed(["alpha"])
+
+
+def test_timeout_is_a_typed_provider_error():
+    def slow(request):
+        raise httpx.ReadTimeout("timed out")
+
+    with pytest.raises(EmbeddingProviderError, match="ReadTimeout"):
+        _embedder(slow).embed(["alpha"])
+
+
+# --- response validation: nothing malformed may escape the adapter -----------
+
+
+def _payload_embedder(data) -> OpenAIEmbedder:
+    return _embedder(lambda request: httpx.Response(200, json={"data": data}))
+
+
+def test_wrong_embedding_count_is_rejected():
+    embedder = _payload_embedder([{"index": 0, "embedding": [1.0, 0.0]}])
+    with pytest.raises(EmbeddingProviderError, match="expected 2 embeddings"):
+        embedder.embed(["a", "b"])
+
+
+def test_duplicate_or_out_of_range_indices_are_rejected():
+    dupes = [{"index": 0, "embedding": [1.0]}, {"index": 0, "embedding": [2.0]}]
+    with pytest.raises(EmbeddingProviderError, match="indices"):
+        _payload_embedder(dupes).embed(["a", "b"])
+    out_of_range = [{"index": 0, "embedding": [1.0]}, {"index": 5, "embedding": [2.0]}]
+    with pytest.raises(EmbeddingProviderError, match="indices"):
+        _payload_embedder(out_of_range).embed(["a", "b"])
+
+
+def test_inconsistent_dimensions_are_rejected():
+    ragged = [{"index": 0, "embedding": [1.0, 2.0]}, {"index": 1, "embedding": [1.0]}]
+    with pytest.raises(EmbeddingProviderError, match="dimensions"):
+        _payload_embedder(ragged).embed(["a", "b"])
+
+
+def test_non_finite_values_are_rejected():
+    # NaN survives httpx's lenient JSON parse; the adapter must still refuse it.
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=b'{"data": [{"index": 0, "embedding": [1.0, NaN]}]}',
+            headers={"content-type": "application/json"},
+        )
+
+    with pytest.raises(EmbeddingProviderError, match="non-finite"):
+        _embedder(handler).embed(["a"])
+
+
+def test_non_numeric_values_are_rejected():
+    bad = [{"index": 0, "embedding": [1.0, "x"]}]
+    with pytest.raises(EmbeddingProviderError, match="non-finite or non-numeric"):
+        _payload_embedder(bad).embed(["a"])
+
+
+def test_missing_data_key_is_rejected():
+    embedder = _embedder(lambda request: httpx.Response(200, json={"nope": []}))
+    with pytest.raises(EmbeddingProviderError, match="'data'"):
+        embedder.embed(["a"])
 
 
 def test_provider_name_pins_model():

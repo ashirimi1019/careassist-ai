@@ -19,8 +19,10 @@ Every requirement in the brief is a known step in a known order, so an autonomou
                           nothing has been written
                                       │
                     ┌─────────────────▼───────────────────────────┐
-   POST /approve ─► │  verify HMAC + expiry + single-use           │
-                    │  ─► write ticket ─► append AuditReceipt      │
+   POST /approve ─► │  LOCKED: verify HMAC ─► replay check ─►      │
+                    │  persisted-event recovery ─► expiry (new     │
+                    │  executions only) ─► persist ONE approval    │
+                    │  event (ticket record + audit receipt)       │
                     │  *** ZERO model calls in this path ***       │
                     └─────────────────────────────────────────────┘
 ```
@@ -33,17 +35,22 @@ POST /chat
  2  Input guard    injection scan -> flags[]; hard-block patterns -> 403
  3  Retrieve       embed query (disk-cached) -> cosine top-k=5
  4  Content guard  neutralize + delimit each chunk as data
- 5  Draft          CHEAP model, 1 call, read-tool schemas attached -> AssistantDraft
+ 5  Draft          CHEAP model, 1 call, structured claims output -> AssistantDraft
+                   (no tool schemas are attached — the draft is a value, not a call)
  6  Validate       Pydantic parse; on failure -> 1 repair call carrying the error
  7  Route          deterministic escalate check; max 1 escalation
  8  Read tools     device_lookup / warranty_check run in Python = ground truth
- 9  Ground         citations exist? quotes verbatim? numerals match tool output?
+ 9  Ground         per claim: chunk exists? quote == that chunk's COMPLETE
+                   stored body? (extractive — the quote IS the claim; no
+                   segmentation, nothing to paraphrase, nothing to crop)
 10  Propose        needs_ticket -> TicketProposal + HMAC token, status=awaiting_approval
-11  Respond        ChatResponse{answer, citations, tool_calls, metering, guardrails}
+11  Respond        ChatResponse{answer from verified claims + Python templates,
+                   citations, tool_calls, metering, guardrails}
 
 POST /approve      <- separate request, ZERO LLM calls in this path
-12  Execute        verify HMAC + expiry + single-use -> write ticket
-                   -> append AuditReceipt -> return receipt
+12  Execute        under one lock: verify HMAC -> acknowledged-replay check
+                   -> persisted-event recovery -> expiry (NEW executions only)
+                   -> persist ONE approval event (ticket + receipt) -> return receipt
 ```
 
 The load-bearing property: **a single LLM turn can never create a ticket.** Creation requires a second HTTP call carrying a server-minted signature, and that path contains no model.
@@ -74,9 +81,9 @@ Envelope markup inside a chunk body is defanged **case-insensitively and whitesp
 
 ### 3.3 Model output → application
 
-Untrusted until it passes, in order: Pydantic parse → citation existence → quote-span verbatim check → numeric cross-check against tool results.
+Untrusted until it passes. **Model-authored factual output may only reproduce exactly one complete retrieved chunk body per claim.** The retrieval layer already chunks the KB by `## ` section, so the retrieved chunk's stored text IS the evidence unit — there is no sentence segmentation, no heuristic parsing, and no reconstruction of evidence text anywhere. The draft's answer is a list of `GroundedClaim{chunk_id, quote}` entries — the quote IS the claim; there is no free-form text field in which rewritten prose could ride. Per claim, in order: Pydantic parse → cited chunk exists in the retrieved set → quote EQUALS `chunk.text` character-for-character (whitespace included, no normalization, no substring, not blank), with a literal-presence check retained behind the equality as defense in depth so any future representation change fails closed. A rewritten span — inverted negation, reversed relation, swapped subject/object, substituted verb, altered number — does not equal the body and cannot ship; neither can a **cropped phrase** ("approved for pediatric surgery." cut out of "The X200 handpiece is not approved for pediatric surgery."), an abbreviation-split fragment ("Smith before using the handpiece."), or text stitched together from non-contiguous parts of a chunk — the verifier never synthesizes evidence text that does not literally exist in the retrieved representation; a numeral in some *other* retrieved chunk authorizes nothing. The shipped answer is composed only of verified chunk bodies plus Python-templated sentences whose numerals come from typed tool results. This is exact whole-chunk verification, deliberately NOT a semantic-entailment claim.
 
-*Enforced in* `schemas.AssistantDraft` and `grounding.verify()`.
+*Enforced in* `schemas.AssistantDraft`/`schemas.GroundedClaim` and `grounding.verify()`.
 
 ### 3.4 Read vs write tools
 
@@ -86,11 +93,17 @@ Read-only tools (`device_lookup`, `warranty_check`) auto-execute. The write tool
 
 ### 3.5 Audit boundary
 
-Append-only, written by Python only. No LLM text is ever authored into a receipt field; drafted text is stored as a quoted payload with its own SHA-256.
+Written by Python only. One successful approval persists exactly ONE typed `ApprovalEvent` — ticket record and audit receipt validated as a single cross-linked unit whose receipt digest must hash that ticket — and both read views derive from the validated event list, so a record that fails validation (invalid receipt, wrong payload hash, unlinked halves, torn tail) vanishes from BOTH views rather than surfacing as a partial approval. Writes are atomic at the file level: the complete replacement store is written to a temp file, fsynced, then `os.replace()`d over the authoritative file, which is never touched until the replacement is durable.
 
-*Enforced in* `audit.append()`.
+Failure semantics are explicit. A failure before the atomic replace leaves neither ticket nor receipt and the approval is retryable (503). A write that WAS durable but whose acknowledgement was lost is recovered idempotently: `execute()` verifies the HMAC first, then consults the event store before creating anything, and a matching retry returns the existing receipt — same ticket ID, never a second execution, even if the retry arrives after `expires_at` (recovery of a completed operation is not a new execution, so expiry applies only to new executions). Replay of an acknowledged approval remains 403. An unreadable event store is a typed infrastructure failure surfaced as a structured 503 (`component: approval_store`), never a raw filesystem traceback.
 
-**Simplification:** receipts are **not hash-chained**. Each carries `payload_sha256` only — no `prev_receipt_sha256`, no chain walk. Per-receipt hashing plus an append-only log gives tamper-evidence for individual records; it does not detect deletion or reordering of the log as a whole. That is a stated, accepted limitation for this build.
+Durability scope, stated precisely: `ApprovalEvent` persistence and ticket/receipt readback survive a process restart; the proposal store (`_PROPOSALS`) and replay set are memory-resident by design. Acknowledgement-ambiguity recovery therefore works only while the proposal remains available in the minting process — after a restart, retrying the original approval request is rejected as an unknown proposal. **Restart-safe approval retries are NOT supported.**
+
+No LLM text is ever authored into a receipt field; drafted text is stored in the ticket half of the event with its SHA-256 in the receipt. The recorded actor is the server-owned label `unauthenticated_demo_approver` — there is no auth layer, so the caller-supplied `approver` string is wire-compatibility text and is never recorded as an identity.
+
+*Enforced in* `schemas.ApprovalEvent`, `audit.py`, and `tools/tickets.py::execute()` (which holds one application lock across the whole check-recover-persist-mark sequence; a multi-process deployment would need durable uniqueness/transaction semantics on `proposal_id` in a real datastore instead).
+
+**Simplification:** receipts are **not hash-chained**. Each carries `payload_sha256` only — no `prev_receipt_sha256`, no chain walk. Per-event payload hashing gives tamper-evidence for an individual ticket record; it does not detect deletion or reordering of the event log as a whole. That is a stated, accepted limitation for this build.
 
 ## 4. Escalation and cost control
 
@@ -149,7 +162,9 @@ Embeddings plus cosine similarity. Anthropic ships no embeddings endpoint, so a 
 
 **Only the OpenAI `text-embedding-3-small` client is implemented.** Voyage `voyage-3-lite` is the documented primary, and `select_provider()` still routes `VOYAGE_API_KEY` to it — but that branch raises `NotImplementedError` rather than running code no key was ever available to exercise. Failing loudly at the selection point beats shipping an untested network client that looks finished. A deterministic seeded `HashEmbedder` exists for tests and evals only and is never selected at runtime.
 
-**Pure-Python cosine, no numpy.** ~120 chunks × 1024 dims is roughly 123k float operations — single-digit milliseconds. Dropping numpy removes the only meaningful wheel-availability risk from a timed build, and "right-sized for the corpus" is a better answer than an unused dependency.
+**Pure-Python cosine, no numpy.** The actual corpus is 33 chunks × 1536 dims (`text-embedding-3-small`) — roughly 51k float operations per query, single-digit milliseconds. Dropping numpy removes the only meaningful wheel-availability risk from a timed build, and "right-sized for the corpus" is a better answer than an unused dependency.
+
+**Dimension validation.** Cached corpus vectors are validated on load — non-empty, finite values, one consistent dimensionality, one vector per chunk — and a cache failing those checks is rebuilt from the provider rather than trusted (malformed provider output is never cached). The `Retriever` derives one expected embedding dimension from the corpus and rejects any query vector that does not match it exactly, and `cosine()` itself refuses mismatched lengths rather than letting `zip()` truncate silently. All of it surfaces as the typed embedding error → structured 503.
 
 Vectors are cached to `data/embeddings.json` keyed by the corpus SHA-256. A cache hit skips the network on second boot; a corpus change invalidates the cache automatically. The committed cache holds real `text-embedding-3-small` vectors for the current corpus — which is also a live-boot dependency worth knowing about: **editing any file under `data/kb/` invalidates it and makes the next boot re-embed the whole corpus against a live key.** Do not touch the corpus without one.
 
@@ -161,7 +176,7 @@ Each is something an interviewer might expect. Each has a one-line justification
 
 | Excluded | Why |
 |---|---|
-| Vector DB (Chroma, pgvector) | 120 chunks. A DB here signals cargo-culting, not scale awareness |
+| Vector DB (Chroma, pgvector) | 33 chunks. A DB here signals cargo-culting, not scale awareness |
 | numpy | Pure-Python cosine is fast enough and removes wheel-availability risk from a timed build |
 | Streaming responses | Fights structured-output validation; ~20 minutes for zero engineering signal |
 | Multi-turn memory | Not required. `session_id` is captured and logged; statelessness is documented as a *designed* limitation, which reads better than a half-built memory layer |
@@ -179,13 +194,13 @@ Each is something an interviewer might expect. Each has a one-line justification
 ## 7. Highest-risk failure modes
 
 **1. Plausible fabrication under a real citation.** The model cites a genuine chunk for a claim that chunk does not support. Highest risk because it defeats the entire premise while looking fine in a casual demo.
-*Mitigation:* citations carry a verbatim `quote`; grounding rejects any quote that is not a substring of the cited chunk, and any numeral in the answer that appears in neither a chunk nor a tool result.
+*Mitigation:* grounding is extractive. A model-authored claim IS its quote — verified by exact equality with the cited chunk's COMPLETE stored body — so there is no field in which a rewritten claim (inverted negation, reversed relation, swapped roles, substituted verb, invented number) could ship, and a context-cropped phrase that drops a "not" fails because a substring is not the whole body. The residual risk is chunk *selection*: a true but irrelevant chunk can still be selected, which deterministic verification cannot detect; the citation card shows the source document and heading so a reviewer sees where the evidence came from.
 
 **2. Injected instruction inside a KB document** steering tool use or approval.
 *Mitigation:* documents are delimited data, write tools are absent from the model-visible registry, and the approval token is HMAC-signed with a secret the model never sees. The defense is structural, not prompt-based.
 
 **3. Warranty math drift between prose and Python** — the model restates a computed date slightly wrong.
-*Mitigation:* the numeric sentence is **templated from `WarrantyResult`** rather than freely written, and grounding's numeric cross-check rejects any unmatched numeral.
+*Mitigation:* the numeric sentence is **templated from `WarrantyResult`** rather than freely written, and under the extractive contract the model cannot restate a number at all — the only numerals in model-authored output are the ones inside verified complete chunk bodies.
 
 **4. Repair and escalation loops burning cost and latency** when output is malformed.
 *Mitigation:* a hard ladder — one repair, then one escalation, then structured failure. Maximum three model calls per request, enforced by a counter and asserted in tests.
@@ -198,7 +213,7 @@ Each is something an interviewer might expect. Each has a one-line justification
 | # | Question | Status | Resolution |
 |---|---|---|---|
 | A | Embedding provider — neither `VOYAGE_API_KEY` nor `OPENAI_API_KEY` may be set | **Resolved** | OpenAI `text-embedding-3-small` implemented and used; the corpus was embedded against it and the vectors are committed to `data/embeddings.json`. The Voyage branch stays `NotImplementedError` until a key exists to test it |
-| B | Who approves — end user in the same chat, or a separate support agent? | Non-blocking, unchanged | Model an `approver` field with role `support_agent`. Demo returns the token to the same client; a code comment states that in production the proposal goes to a review queue and the token never reaches the requester |
+| B | Who approves — end user in the same chat, or a separate support agent? | Non-blocking, resolved honestly | There is no auth layer, so the wire `approver` field is kept for compatibility but ignored for identity; the persisted actor is always `unauthenticated_demo_approver`. Demo returns the token to the same client; in production the proposal goes to a review queue behind real authentication |
 | C | Cost basis — hardcoded price table or API-reported? | Non-blocking, unchanged | Hardcoded per-model `$/MTok` constants with `# verify at build time`. Report as `cost_usd_estimated` |
 
 **Still open, and the one to state plainly:** no live-provider run has ever happened. Every claim in this document about *pipeline behavior* is backed by the offline suites; no claim about *model output quality*, real token counts, real latency, or semantic retrieval calibration is backed by anything. `ANTHROPIC_API_KEY` plus `OPENAI_API_KEY` must both be set before the live demo, and the pre-interview check in `docs/implementation-plan.md` §1.5 is the step that closes this.

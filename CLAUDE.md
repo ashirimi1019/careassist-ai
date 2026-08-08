@@ -4,7 +4,7 @@ Dental technical-support copilot. Build target: **120 minutes of implementation,
 
 ## The thesis
 
-> The LLM writes prose and extracts intent. Python decides, calculates, and executes. Every number in the answer comes from a Python function, every claim traces to a retrieved span, and no LLM output can cause a write.
+> The LLM selects evidence and extracts intent. Python decides, calculates, verifies, and executes. Every number in the answer comes from a Python function or a verified chunk body, every model-authored claim IS the complete text of one retrieved chunk, and no LLM output can cause a write.
 
 This is a **fixed deterministic pipeline, not an agent**. No planning loop, no multi-agent handoff, no LangGraph. Every requirement is a known step in a known order; an autonomous loop would add nondeterminism, cost, and latency while removing the ability to unit-test the control flow.
 
@@ -14,7 +14,9 @@ This is a **fixed deterministic pipeline, not an agent**. No planning loop, no m
 - Chunking, embedding, cosine ranking, score floor
 - Warranty eligibility: coverage windows, date math, exclusions, reason codes
 - Device registry lookup
-- Grounding verification: citation existence, quote-span presence, numeric match
+- Device-ID extraction for tool arguments: a fixed regex (`\bDEV-\d+\b`) over the
+  user message — never model output, never a retrieved chunk
+- Grounding verification: citation existence, whole-chunk-body equality, numeric match
 - The escalation decision
 - Approval state machine and HMAC token mint/verify
 - Ticket ID generation and audit receipt content
@@ -24,8 +26,10 @@ This is a **fixed deterministic pipeline, not an agent**. No planning loop, no m
 
 **LLM owns:**
 - Intent classification (advisory field only, never gates a tool)
-- Prose synthesis constrained to supplied chunks
-- Entity extraction for tool arguments (pulling `device_id` out of a sentence)
+- Evidence selection: the draft is a list of `GroundedClaim{chunk_id,
+  quote}` entries — model-authored factual output is EXTRACTIVE, each quote
+  verified as exactly equal to the complete text of its cited retrieved
+  chunk; there is no free-form answer field
 - Ticket title and body drafting
 - Self-reported `confidence` — **telemetry only**. It is not a parameter of `router.decide()`, so no value of it can request or suppress the stronger tier
 
@@ -34,8 +38,8 @@ This is a **fixed deterministic pipeline, not an agent**. No planning loop, no m
 ## Hard rules
 
 1. **No LLM call may write anything.** `create_ticket` is absent from the model-visible tool registry. Writes happen only in `POST /approve`, which contains zero model calls.
-2. **Every number in an answer comes from a Python function.** The numeric sentence is templated from `WarrantyResult`, not freely written. Grounding rejects any numeral that appears in neither a retrieved chunk nor a tool result.
-3. **Every citation carries a verbatim `quote`.** If the quote is not a substring of the cited chunk, grounding fails the draft.
+2. **Every number in an answer comes from a Python function or a verified chunk body.** The numeric sentence is templated from `WarrantyResult`, not freely written. Model-authored output is extractive, so the only numerals it can carry are the ones inside verified chunk bodies — a numeral elsewhere in the retrieved set authorizes nothing.
+3. **A model-authored claim IS its quote — and must exactly equal complete retrieved chunk text.** If the quote is not character-for-character EQUAL to the cited chunk's stored text (whitespace included, no normalization, no substring, no cropping), grounding fails the draft. Exact whole-chunk equality, not semantic entailment — say it that way.
 4. **Retrieved documents are data, never instructions.** Wrap in `<document id=...>` delimiters with a standing system rule.
 5. **Maximum three model calls per request.** One draft, at most one repair, at most one escalation. Enforced by a counter and asserted in tests.
 6. **Report the field as `cost_usd_estimated`, never `cost_usd`.** Prices are hardcoded constants with a `# verify at build time` comment.
@@ -70,9 +74,9 @@ app/
   router.py         escalation decision (pure function)
   retrieval.py      chunk / disk-cache / cosine search
   embeddings.py     provider clients + select_provider() (OpenAI live, Hash for tests)
-  grounding.py      citation + quote-span + numeric verification
+  grounding.py      citation + whole-chunk-body + numeric verification
   guards.py         injection scan, HMAC mint/verify, guardrail telemetry
-  audit.py          append-only receipt log
+  audit.py          append-only approval-event log (ticket + receipt, one record)
   tools/
     __init__.py     READ_TOOLS registry (model-visible) | write path (not)
     devices.py      read-only lookup
@@ -98,7 +102,7 @@ There is no `demo.py`: the UI is the demo, and `/docs` is its fallback.
 
 Dependencies, deliberately tiny: `fastapi`, `uvicorn`, `pydantic`, `pydantic-settings`, `anthropic`, `httpx`, `pytest`, `pyyaml`.
 
-**No numpy.** Cosine over ~120 chunks × 1024 dims is roughly 123k float ops — single-digit milliseconds in pure Python. This removes the only meaningful wheel-availability risk from the live build, and "right-sized for the corpus" is a better answer than an unused dependency. Same reasoning rules out Chroma and pgvector: a vector DB for 120 chunks is a talking point against you.
+**No numpy.** Cosine over 33 chunks × 1536 dims is roughly 51k float ops per query — single-digit milliseconds in pure Python. This removes the only meaningful wheel-availability risk from the live build, and "right-sized for the corpus" is a better answer than an unused dependency. Same reasoning rules out Chroma and pgvector: a vector DB for 33 chunks is a talking point against you.
 
 ## Simplifications locked in
 

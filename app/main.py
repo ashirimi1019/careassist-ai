@@ -15,9 +15,13 @@ from fastapi.responses import FileResponse
 
 from app import audit
 from app.config import settings  # importing also makes invalid config fail at boot
-from app.embeddings import EmbeddingProviderUnavailable, select_provider
+from app.embeddings import (
+    EmbeddingProviderError,
+    EmbeddingProviderUnavailable,
+    select_provider,
+)
 from app.guards import InputRejected, InputTooLarge, check_admissible
-from app.llm import AnthropicLLM, CredentialsMissing
+from app.llm import AnthropicLLM, CredentialsMissing, ModelProviderUnavailable
 from app.pipeline import Pipeline
 from app.retrieval import Retriever
 from app.schemas import (
@@ -93,16 +97,45 @@ def chat(request: ChatRequest) -> ChatResponse:
         NotImplementedError,
     ) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return pipeline.run(request)
+    except EmbeddingProviderError as exc:  # corpus (re-)embed failed at build
+        raise HTTPException(
+            status_code=503, detail={"error": str(exc), "component": "embeddings"}
+        ) from exc
+    # Infrastructure failures during the request are structured 503s.
+    # HTTP 200 status=refused is reserved for content/evidence refusals only.
+    try:
+        return pipeline.run(request)
+    except EmbeddingProviderError as exc:
+        raise HTTPException(
+            status_code=503, detail={"error": str(exc), "component": "embeddings"}
+        ) from exc
+    except ModelProviderUnavailable as exc:
+        raise HTTPException(
+            status_code=503, detail={"error": str(exc), "component": "model_provider"}
+        ) from exc
 
 
 @app.post("/approve")
 def approve(request: ApprovalRequest) -> AuditReceipt:
-    """Execute an approved proposal. Zero LLM calls; all failures 403, zero writes."""
+    """Execute an approved proposal. Zero LLM calls.
+
+    Verification failures are 403 with zero writes. Any approval-store
+    infrastructure failure — the authoritative event log unreadable, or a
+    persistence attempt unconfirmed — is a structured 503 naming the
+    component, never a raw filesystem traceback; nothing is marked executed
+    in memory. Retrying the same token is safe; it either creates the one
+    event after a pre-replace failure or recovers the existing event after
+    an ambiguous post-persistence failure.
+    """
     try:
         return execute(request)
     except ApprovalError as exc:
         raise HTTPException(status_code=403, detail=exc.reason) from exc
+    except audit.AuditStoreError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": str(exc), "component": "approval_store"},
+        ) from exc
 
 
 @app.get("/devices/{device_id}")
@@ -115,4 +148,10 @@ def device(device_id: str) -> DeviceRecord:
 
 @app.get("/audit")
 def audit_log() -> list[AuditReceipt]:
-    return audit.list_receipts()
+    try:
+        return audit.list_receipts()
+    except audit.AuditStoreError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": str(exc), "component": "approval_store"},
+        ) from exc
