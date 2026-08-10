@@ -66,7 +66,12 @@ def test_index_serves_the_ui():
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
     assert "<title>CareAssist AI</title>" in response.text
-    assert response.text == INDEX_HTML.read_text(encoding="utf-8")
+    # BYTES, not text: FileResponse streams the file verbatim, so the route's
+    # contract is body bytes == file bytes. Comparing decoded text would apply
+    # Python's universal-newline translation to the file side only, making the
+    # assertion pass on an LF checkout and fail on a CRLF one (git
+    # core.autocrlf=true on Windows) even though the route is correct.
+    assert response.content == INDEX_HTML.read_bytes()
 
 
 def test_index_makes_no_model_calls(monkeypatch):
