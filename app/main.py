@@ -22,8 +22,8 @@ from app.embeddings import (
 )
 from app.guards import InputRejected, InputTooLarge, check_admissible
 from app.llm import AnthropicLLM, CredentialsMissing, ModelProviderUnavailable
-from app.pipeline import Pipeline
-from app.retrieval import Retriever
+from app.pipeline import Pipeline, PolicyPathUnavailable
+from app.retrieval import EvidenceConfigurationError, Retriever
 from app.schemas import (
     ApprovalRequest,
     AuditReceipt,
@@ -101,6 +101,10 @@ def chat(request: ChatRequest) -> ChatResponse:
         raise HTTPException(
             status_code=503, detail={"error": str(exc), "component": "embeddings"}
         ) from exc
+    except EvidenceConfigurationError as exc:
+        raise HTTPException(
+            status_code=503, detail={"error": str(exc), "component": "configuration"}
+        ) from exc
     # Infrastructure failures during the request are structured 503s.
     # HTTP 200 status=refused is reserved for content/evidence refusals only.
     try:
@@ -112,6 +116,12 @@ def chat(request: ChatRequest) -> ChatResponse:
     except ModelProviderUnavailable as exc:
         raise HTTPException(
             status_code=503, detail={"error": str(exc), "component": "model_provider"}
+        ) from exc
+    except PolicyPathUnavailable as exc:
+        # A policy-REQUIRED escalation the call budget cannot fund. Not an
+        # evidence refusal — the required check never ran, so no result ships.
+        raise HTTPException(
+            status_code=503, detail={"error": str(exc), "component": "model_policy"}
         ) from exc
 
 

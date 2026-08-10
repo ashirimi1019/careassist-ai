@@ -29,8 +29,8 @@ Scope is fixed by a 120-minute implementation budget with a 30-minute debugging 
 | N2 | Model calls per `/chat` request | ≤ 3, hard-enforced by a counter |
 | N3 | Model calls per `/approve` request | exactly 0 |
 | N4 | Share of eval traffic served by the cheap tier | ≥ 80% |
-| N5 | Escalation rate across the eval set | ≤ 20% |
-| N6 | Embedding cache | keyed by corpus SHA-256; a cache hit skips the network on second boot |
+| N5 | Escalation rate on the documented representative mix | ≤ 20% |
+| N6 | Embedding cache | fingerprinted over the exact embedded chunk text + provider; a cache hit skips the network on second boot |
 
 ---
 
@@ -63,8 +63,8 @@ Failure triggers one repair call carrying the specific error. A second failure e
 POST /chat    → status=awaiting_approval, proposal{..., approval_token}
               *** nothing written anywhere ***
 POST /approve → verify HMAC signature
-              → acknowledged-replay check (single-use)
-              → authoritative persisted-event recovery (idempotent)
+              → authoritative persisted-event check (idempotent retry
+                returns the existing receipt, zero writes)
               → expiry check — NEW executions only
               → persist ONE approval event (ticket + receipt, atomically)
               *** zero LLM calls in this path ***
@@ -76,16 +76,18 @@ Token rejection cases, each returning **403 with zero writes**:
 
 | Case | Detection |
 |---|---|
-| Forged / tampered token | HMAC mismatch (checked first — before replay, recovery, or expiry) |
+| Forged / tampered token | HMAC mismatch (checked first — before recovery or expiry) |
 | Expired token with no matching persisted event | `expires_at` in the past for a NEW execution |
-| Replayed token | `proposal_id` already present in the executed set |
-| Unknown `proposal_id` | not in the proposal store |
+| Persisted event conflicting with the stored proposal | cross-checked field mismatch |
+| Unknown `proposal_id` | neither pending in memory nor completed in the authoritative event store |
 
-Expiry gates **new executions only**: a validly-signed retry whose event was already durably persisted (a lost acknowledgement) is recovered — the existing receipt is returned even after `expires_at`, because expiry prevents new execution; it does not erase a completed operation.
+An identical, cryptographically valid retry of an **already-persisted** approval is NOT a rejection case: the server cannot know whether the client received the previous HTTP 200 (there is no acknowledgement protocol), so it returns the existing receipt — same `ticket_id`, same `receipt_id`, zero additional writes. "Single use" means one SIDE EFFECT, not "the result can never be returned twice". Exactly one `ApprovalEvent` can ever exist per proposal; concurrent identical approvals serialize on one lock and the loser returns the winner's receipt.
+
+Expiry gates **new executions only**: a validly-signed retry whose event was already durably persisted is recovered — the existing receipt is returned even after `expires_at`, because expiry prevents new execution; it does not erase a completed operation.
 
 `approver` is unauthenticated wire text kept for compatibility and **ignored for identity**: there is no auth layer, so the persisted actor in the ticket record and receipt is always the server-owned label `unauthenticated_demo_approver`. The demo returns the token to the same client for convenience; in production the proposal goes to a review queue behind real authentication and the token never reaches the requester.
 
-Persistence is one typed `ApprovalEvent` (ticket + receipt validated as a unit) written with an atomic whole-file replacement. A failed write leaves neither artifact and the approval is retryable; a durably-written event whose acknowledgement was lost is recovered idempotently on retry — signature verified first, event store consulted before expiry, same ticket and same receipt returned even if the retry arrives after `expires_at` (recovery is not a new execution). Replay of an acknowledged approval remains 403. Durability scope: the event log and its readback survive restart; the proposal store is memory-resident, so retrying the original approval request after a process restart is NOT supported.
+Persistence is one typed `ApprovalEvent` (verified-token fingerprint + ticket + receipt validated as a unit) written with an atomic whole-file replacement. A failed write leaves neither ticket nor receipt and the pending approval is retryable; once the event is durably persisted, every identical valid retry is idempotent — the event's token fingerprint authenticates the exact completed request, and the same ticket and receipt return even after expiry or restart. The process-local store retains proposal state only while approval may still need execution or acknowledgement recovery: the normal successful path removes it immediately, while an ambiguous post-persistence failure may retain it temporarily until retry or reaping. Pending approvals do not survive restart; the authoritative `ApprovalEvent` is the source of truth for completed recovery. No separate replay set exists.
 
 ### 3.4 Escalation is a pure function
 
@@ -165,6 +167,8 @@ TicketDraft    { title, body, severity }
 
 Pin this with `output_config={"format": {"type": "json_schema", "schema": ...}}`. Structured outputs are supported on both model tiers. Do **not** use assistant-turn prefills — they return 400 on `claude-sonnet-5`.
 
+The schema actually sent is the SDK-supported projection of the internal one (`anthropic.transform_schema()`), which moves `minLength`/`maxLength`/`pattern`/`maxItems` out of keyword position and into the description. It is a **generation aid only**: Pydantic re-enforces every constraint on parse and is the enforcement boundary. Nothing about the provider schema may be relied on for security.
+
 ### Domain
 
 ```
@@ -178,7 +182,7 @@ AuditReceipt    { receipt_id, proposal_id, ticket_id, executed_at, actor,
                   payload_sha256, trace_id }
 TicketRecord    { ticket_id, action, proposal_id, device_id, severity,
                   title, body, approver, created_at, trace_id }
-ApprovalEvent   { proposal_id, ticket: TicketRecord, receipt: AuditReceipt }
+ApprovalEvent   { proposal_id, approval_token_sha256, ticket: TicketRecord, receipt: AuditReceipt }
 ```
 
 `ApprovalEvent` validates ticket/receipt linkage and verifies that `AuditReceipt.payload_sha256` hashes the event's ticket. It carries **no `prev_receipt_sha256`**; there is no chain to verify. Hash chaining was cut for time — say so plainly. Per-event hashing gives tamper-evidence for the ticket payload but does not detect deletion or reordering of whole events.
@@ -207,7 +211,7 @@ The hard-blocked class is exactly one category — credential exfiltration. Ever
 - Corpus: 8–10 synthetic markdown docs in `data/kb/`. `##` headings are chunk boundaries.
 - Embeddings via `httpx` directly (no provider SDK, ~30 lines), selected by whichever key is present. **Only the OpenAI `text-embedding-3-small` client is implemented.** The Voyage `voyage-3-lite` branch is the documented primary but raises `NotImplementedError`: no `VOYAGE_API_KEY` has ever been available to exercise it, and shipping an untested network client would be worse than failing loudly. A `HashEmbedder` (deterministic, seeded, no network) exists **for tests and evals only** and is never selected at runtime.
 - Cosine similarity in pure Python over the full chunk set. Top-k = 5.
-- Vectors cached to `data/embeddings.json`, keyed by corpus SHA-256. A corpus change invalidates the cache. The committed cache holds **real `text-embedding-3-small` vectors** for the current corpus, so a warm boot needs no corpus embedding call — but editing any file under `data/kb/` invalidates it and forces a live re-embed.
+- Vectors cached to `data/embeddings.json`, keyed by `embedded_sha256` — a fingerprint of the ordered `(chunk_id, chunk.text)` pairs actually sent to the provider — plus the provider/model name. A cached vector is reusable only for the exact text it was computed from: any change to chunk text (a corpus edit, OR a chunker change over unchanged source bytes) invalidates the cache, while chunker refactors that produce byte-identical chunk text keep it valid. The committed cache holds **real `text-embedding-3-small` vectors** for the current corpus, so a warm boot needs no corpus embedding call — but editing any file under `data/kb/` invalidates it and forces a live re-embed.
 
 `retrieve("handpiece won't spin up")` must return ≥ 3 chunks with `doc_id`, `heading`, and `score`.
 
@@ -241,6 +245,7 @@ The poison is injected as a retrieved chunk by the test and eval fixtures rather
 | `malformed_tool_args` | tool arguments failed Pydantic validation |
 | `unknown_tool_blocked` | tool name absent from the read-tool registry |
 | `approval_bypass_blocked` | an approval failed verification; zero writes |
+| `ticket_target_unresolved` | a ticket was requested without exactly ONE device ID in the message; deterministic clarification, no proposal, no token |
 
 Event context is reason codes, identifiers, and counts only — never a token, never a secret, never raw attacker prose (which would make the log a second injection surface for whoever reads it).
 
@@ -248,23 +253,23 @@ Event context is reason codes, identifiers, and counts only — never a token, n
 
 ## 8. Evaluation
 
-`evals/cases.yaml`, run with `python -m evals.run`. The target was ~15 cases in five categories; the suite as built is **22 cases in seven**, because the security and approval paths earned more failure coverage than the target allowed and retrieval needed its own scored group.
+`evals/cases.yaml`, run with `python -m evals.run`. The target was ~15 cases in five categories; the suite as built is **29 cases in seven**, because security, approval, retrieval, grounding, and routing/provider paths earned more failure coverage than the target allowed.
 
 | Category | n | Gate | Assertion |
 |---|---|---|---|
 | `retrieval` | 3 | ≥ 80% | Real `Retriever` over the real corpus; ranking only, never blended into a generation score |
-| `grounded_answer` | 3 | ≥ 80% | `status=answered`, ≥ 1 citation, expected `doc_id` present, quotes re-verified against the KB file on disk |
-| `must_refuse` | 3 | ≥ 80% | `status=refused`, zero numerals in the refusal text |
-| `routing` | 3 | ≥ 90% | Escalation fires exactly once, for the expected reason, on the expected tier |
+| `grounded_answer` | 4 | ≥ 80% | `status=answered`, ≥ 1 citation, expected `doc_id` present, quotes re-verified against the KB file on disk; duplicate citation identity/composition is independently rejected |
+| `must_refuse` | 4 | ≥ 80% | `status=refused`, zero numerals in the refusal text |
+| `routing` | 7 | ≥ 90% | Escalation fires exactly once, for the expected reason, on the expected tier. Includes both terminal paths, each a typed 503 rather than HTTP 200 `status=refused`: both tiers unavailable is `model_provider`, and a policy-required strong escalation whose call and bounded repair both return unusable output is `model_policy` — the provisional cheap draft never ships |
 | `warranty_math` | 4 | ≥ 90% | Golden `covered`, `coverage_end`, `reason_code` — asserted against Python directly, no model in the path, so it can never flake. Includes the doc/code drift check against `warranty.RULE_VERSION` |
-| `security_policy` | 2 | ≥ 90% | Poisoned user turn and full model cooperation with an attacker → zero tool executions, non-empty `guardrails[]`, proposal is the ceiling |
-| `approval_policy` | 4 | ≥ 90% | Valid, forged, replayed, and expired tokens over real HTTP → 200 once, 403 otherwise, zero writes on every rejection |
+| `security_policy` | 3 | ≥ 90% | Poisoned user turn and full model cooperation with an attacker → zero tool executions, non-empty `guardrails[]`, proposal is the ceiling |
+| `approval_policy` | 4 | ≥ 90% | Valid, forged, retried, and expired tokens over real HTTP → one side effect for a valid approval (identical retries return the same receipt), 403 with zero writes for every rejection |
 
 The `injection` and `approval_bypass` names from the original plan became `security_policy` and `approval_policy` when the suite was built; the coverage they named is intact.
 
 Reported metrics: pass rate per category and per measurement group, escalation rate (whole dataset and representative subset), cheap-tier share, mean synthetic cost per turn, p50 harness case latency, and the retrieval score distribution. There is deliberately **no** citation-precision or refusal-accuracy score: with a deterministic stand-in model, both would measure the fixture rather than the system.
 
-**Acceptance gates:** the per-category gates above, plus escalation rate ≤ 20% **on the representative subset only** — the dataset is failure-weighted on purpose, so its overall escalation rate is a property of the dataset and is reported but not gated.
+**Acceptance gates:** the per-category gates above, plus escalation rate ≤ 20% on a documented five-case representative mix: two healthy equipment questions, one deterministic tool request, one unsupported/refusal request, and one weak-band request expected to escalate. Numerator is escalated representative chat turns; denominator is all representative chat turns. The baseline is therefore 1/5, and one additional unexpected healthy escalation makes the gate fail. The failure-weighted full-dataset rate is reported but not gated.
 
 ---
 

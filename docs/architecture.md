@@ -19,10 +19,11 @@ Every requirement in the brief is a known step in a known order, so an autonomou
                           nothing has been written
                                       │
                     ┌─────────────────▼───────────────────────────┐
-   POST /approve ─► │  LOCKED: verify HMAC ─► replay check ─►      │
-                    │  persisted-event recovery ─► expiry (new     │
-                    │  executions only) ─► persist ONE approval    │
-                    │  event (ticket record + audit receipt)       │
+   POST /approve ─► │  LOCKED: verify HMAC ─► persisted-event      │
+                    │  check (identical retry -> same receipt,     │
+                    │  zero writes) ─► expiry (new executions      │
+                    │  only) ─► persist ONE approval event         │
+                    │  (ticket record + audit receipt)             │
                     │  *** ZERO model calls in this path ***       │
                     └─────────────────────────────────────────────┘
 ```
@@ -48,8 +49,9 @@ POST /chat
                    citations, tool_calls, metering, guardrails}
 
 POST /approve      <- separate request, ZERO LLM calls in this path
-12  Execute        under one lock: verify HMAC -> acknowledged-replay check
-                   -> persisted-event recovery -> expiry (NEW executions only)
+12  Execute        under one lock: verify HMAC -> persisted-event check
+                   (identical retry returns the existing receipt, zero writes)
+                   -> expiry (NEW executions only)
                    -> persist ONE approval event (ticket + receipt) -> return receipt
 ```
 
@@ -93,15 +95,15 @@ Read-only tools (`device_lookup`, `warranty_check`) auto-execute. The write tool
 
 ### 3.5 Audit boundary
 
-Written by Python only. One successful approval persists exactly ONE typed `ApprovalEvent` — ticket record and audit receipt validated as a single cross-linked unit whose receipt digest must hash that ticket — and both read views derive from the validated event list, so a record that fails validation (invalid receipt, wrong payload hash, unlinked halves, torn tail) vanishes from BOTH views rather than surfacing as a partial approval. Writes are atomic at the file level: the complete replacement store is written to a temp file, fsynced, then `os.replace()`d over the authoritative file, which is never touched until the replacement is durable.
+Written by Python only. One successful approval persists exactly ONE typed `ApprovalEvent` — ticket record and audit receipt validated as a single cross-linked unit whose receipt digest must hash that ticket — and both read views derive from the validated event list. A record that fails validation (invalid receipt, wrong payload hash, unlinked halves, torn tail — any non-blank malformed line) makes the store **corrupt and the store fails closed**: reads raise a typed `AuditCorruptionError`, no view is derived, no new approval can be written, and the authoritative file — including the bad record, which is evidence — is left byte-for-byte unchanged. Malformed authoritative data is never silently excluded or rewritten away; repair is a manual, out-of-band operation. Writes are atomic at the file level: the complete replacement store is written to a temp file, fsynced, then `os.replace()`d over the authoritative file, which is never touched until the replacement is durable.
 
-Failure semantics are explicit. A failure before the atomic replace leaves neither ticket nor receipt and the approval is retryable (503). A write that WAS durable but whose acknowledgement was lost is recovered idempotently: `execute()` verifies the HMAC first, then consults the event store before creating anything, and a matching retry returns the existing receipt — same ticket ID, never a second execution, even if the retry arrives after `expires_at` (recovery of a completed operation is not a new execution, so expiry applies only to new executions). Replay of an acknowledged approval remains 403. An unreadable event store is a typed infrastructure failure surfaced as a structured 503 (`component: approval_store`), never a raw filesystem traceback.
+Failure semantics are explicit. A failure before the atomic replace leaves neither ticket nor receipt and the approval is retryable (503). Once the event IS durably persisted, an identical cryptographically valid retry is idempotent: the server cannot know whether the client received the previous HTTP 200 (there is no acknowledgement protocol), so `execute()` verifies the HMAC first, consults the authoritative event store before creating anything, and a matching retry returns the existing receipt — same ticket ID, same receipt ID, zero additional writes, even if the retry arrives after `expires_at` (recovery of a completed operation is not a new execution, so expiry applies only to new executions). "Single use" means one side effect — exactly one `ApprovalEvent` can ever exist per proposal — not "the result can never be returned twice". An unreadable event store, like a corrupt one, is a typed failure surfaced as a structured 503 (`component: approval_store`), never a raw filesystem traceback.
 
-Durability scope, stated precisely: `ApprovalEvent` persistence and ticket/receipt readback survive a process restart; the proposal store (`_PROPOSALS`) and replay set are memory-resident by design. Acknowledgement-ambiguity recovery therefore works only while the proposal remains available in the minting process — after a restart, retrying the original approval request is rejected as an unknown proposal. **Restart-safe approval retries are NOT supported.**
+Durability scope, stated precisely: `_PROPOSALS` retains process-lifetime proposal state only while approval may still need execution or acknowledgement recovery. Expired entries are reaped under the same lock as execution and the normal successful path removes state immediately; an ambiguous post-persistence failure may retain it temporarily until retry or reaping resolves the state. Restart-safe pending approval is not supported. The authoritative `ApprovalEvent` persists a fingerprint of the already-verified approval token with the linked ticket and receipt, so an identical completed retry recovers after expiry or restart without an unbounded in-process replay set.
 
 No LLM text is ever authored into a receipt field; drafted text is stored in the ticket half of the event with its SHA-256 in the receipt. The recorded actor is the server-owned label `unauthenticated_demo_approver` — there is no auth layer, so the caller-supplied `approver` string is wire-compatibility text and is never recorded as an identity.
 
-*Enforced in* `schemas.ApprovalEvent`, `audit.py`, and `tools/tickets.py::execute()` (which holds one application lock across the whole check-recover-persist-mark sequence; a multi-process deployment would need durable uniqueness/transaction semantics on `proposal_id` in a real datastore instead).
+*Enforced in* `schemas.ApprovalEvent`, `audit.py`, and `tools/tickets.py::execute()` (which holds one application lock across the whole check-recover-persist sequence; a multi-process deployment would need durable uniqueness/transaction semantics on `proposal_id` in a real datastore instead).
 
 **Simplification:** receipts are **not hash-chained**. Each carries `payload_sha256` only — no `prev_receipt_sha256`, no chain walk. Per-event payload hashing gives tamper-evidence for an individual ticket record; it does not detect deletion or reordering of the event log as a whole. That is a stated, accepted limitation for this build.
 
@@ -135,6 +137,7 @@ Three API constraints shape the call sites:
 - `claude-sonnet-5` rejects non-default `temperature`, `top_p`, `top_k` and rejects `thinking.budget_tokens` — each returns 400. Behavior is steered by prompting only.
 - `claude-sonnet-5` runs **adaptive thinking by default** when `thinking` is omitted, which spends tokens and adds latency. Pass `thinking={"type": "disabled"}` on the escalation call so demo latency stays predictable.
 - Assistant-turn prefills return 400 on `claude-sonnet-5`. `AssistantDraft` is pinned with `output_config={"format": {"type": "json_schema", "schema": ...}}` instead. Structured outputs work on both tiers.
+- The adapter accepts only a normal `end_turn` with exactly one nonempty text block. `max_tokens` and `model_context_window_exceeded` are typed output-capacity failures, provider `refusal` has its own typed subtype, and empty/unexpected response shapes are provider failures. They use the bounded provider-fallback path and map unresolved generation to 503; they never masquerade as schema repair or evidence refusal. The verified SDK range is `anthropic>=0.120.2,<0.121`.
 
 **Cost basis.** Hardcoded per-model `$/MTok` constants in `config.py`, each with a `# verify at build time` comment. Reported as `cost_usd_estimated`, never `cost_usd`. Naming honesty is free credibility.
 
@@ -145,16 +148,28 @@ The repair/escalate ladder is hard-capped: one repair, then one escalation, then
 | Bound | Value | Where |
 |---|---|---|
 | User message length | `max_input_chars` (4000) | `check_admissible()`, before retrieval — 413 |
-| Chunk body in prompt | `max_chunk_chars` (4000) | `neutralize_chunk()` clamps and marks `[truncated]` |
+| Chunk/evidence body | `max_chunk_chars` (384), `max_chunk_utf8_bytes` (384), and compact-JSON string bytes (400) | exact corpus representation validation before embedding; prompt clamp is defense in depth |
 | Results per query | `retrieval_top_k` (5), ceiling `MAX_TOP_K` (20) | `Retriever.retrieve()` |
-| Model calls | `max_model_calls_per_request` (3) | `_Budget.spend()` |
+| Model calls | `ABSOLUTE_MAX_MODEL_CALLS` (3) — config may not exceed it. A policy-required escalation is fail-closed in both directions: one the budget cannot fund is a 503, and one whose strong call *and* single strong-tier repair both return unusable output is also a 503 (`component=model_policy`) — the provisional cheap draft never ships | `Settings` validation + `_Budget` (explicit exceptions, `-O`-proof) + `_commit_required_escalation` |
 | Guardrail event log | 500 entries | bounded `deque` in `guards` |
 
-These bound the **untrusted-content contribution** to a prompt at `max_input_chars + retrieval_top_k * max_chunk_chars`. That is *not* the total prompt size: fixed overhead the attacker does not control is additional — the system prompt, per-chunk envelope markup, and template boilerplate, plus on a repair call the prior draft (capped by `llm.DRAFT_MAX_TOKENS`) and the validation errors. The total is bounded, but strictly larger than the figure above; the claim worth making is that no *attacker-supplied* text can grow it without limit.
+These bound the **untrusted-content contribution** to a prompt at `max_input_chars + retrieval_top_k * max_chunk_chars`. Separately, every variable model-authored `AssistantDraft` string has an explicit character or enum bound and, where escaping matters, a compact-JSON byte bound.
+
+**Draft capacity is three limits in three units, and none converts into another.** Conflating them is the specific error this section used to make.
+
+| Limit | Unit | What it bounds | Enforced |
+|---|---|---|---|
+| `DRAFT_MAX_TOKENS` (1,536) | provider tokens | the provider's generation budget for one draft call | the provider itself — `stop_reason` `max_tokens` / `model_context_window_exceeded` becomes `ProviderOutputCapacityError` |
+| `DRAFT_CANONICAL_JSON_BYTE_BUDGET` (2,048) | bytes, **post-parse** | the compact JSON size of an already-validated `AssistantDraft` — application state, repair payloads, logs | `Settings` validation at boot |
+| `DRAFT_RAW_RESPONSE_MAX_BYTES` (8,192) | bytes, **pre-parse** | the response text as it arrives, before `json.loads` and before Pydantic | `pipeline._draft` → `ProviderResponseTooLargeError` |
+
+Boot validation constructs the field-maximal valid two-claim draft and serializes it compactly: the current canonical worst case is **1,372 UTF-8 bytes**, inside the 2,048-byte canonical budget. That is a statement about the *parsed* object only. It does **not** bound the raw wire form — `"a"` is six raw bytes that parse to one character, and a numeric lexeme may run for kilobytes while parsing to an ordinary float — and it does **not** predict tokens in either direction. The raw bound is derived separately: the largest *legal* escaping of a character-maximal valid draft is **7,305 bytes**, so 8,192 comfortably admits the application's expected structured-output representations — that modeled worst case included — and rejects pathological output before the parser sees it. It is deliberately *not* claimed to admit every legal JSON serialization of a valid draft: JSON allows arbitrary insignificant whitespace and arbitrarily long numeric spellings, so no finite bound could. Under that bound the parser still runs, and `json.loads` can fail with more than `JSONDecodeError` — a numeric lexeme past CPython's integer-string conversion limit raises `ValueError`, deep nesting raises `RecursionError` — so both are treated as unusable model *content* and enter the bounded repair ladder rather than escaping as a 500. Both invariants are re-checked at boot, so contradictory settings fail validation; a corpus chunk above any configured evidence-unit ceiling likewise fails pipeline construction as configuration rather than later becoming a false evidence refusal.
+
+The **provider-facing schema is a generation aid, never an enforcement boundary.** `ASSISTANT_DRAFT_SCHEMA` states the full application contract; what goes on the wire is `PROVIDER_ASSISTANT_DRAFT_SCHEMA`, derived through the pinned SDK's own `anthropic.transform_schema()`, which strips `minLength`/`maxLength`/`pattern`/`maxItems` from keyword position and appends them to the description. So the model reads the restrictions but the request matches the documented structured-output contract. Pydantic re-enforces every one of them on parse — with `strict=True` on the three provider-parsed models, so `"0.5"` is not a confidence and `1` is not a boolean — and output that satisfies the provider schema while violating the application contract feeds the ordinary bounded repair ladder. Grounding still requires the exact whole chunk with no truncation.
 
 `Pipeline.run()` contains **no loop statement** — every ladder rung is written out explicitly, so the call count is a property of the source and not only of the counter. Its only iteration is comprehensions over the already-bounded retrieved set. `test_guards.py` asserts this on the AST.
 
-**What these bounds do not cover, stated so nobody has to discover it in the demo:** every bound above is *per request*. There is no rate limiting, no quota, and no auth (auth is excluded by the brief), so cost is bounded per request and unbounded per client — anyone who can reach `/chat` can spend money in a loop. The same gap makes `/approve` reachable by anyone holding a token, which is why the token is single-use, short-lived, and bound to the exact payload rather than being a bearer credential for the endpoint as a whole. Both are accepted limitations of a local demo, not oversights: a per-IP limiter is the first thing to add before this faces a network.
+**What these bounds do not cover, stated so nobody has to discover it in the demo:** every bound above is *per request*. There is no rate limiting, no quota, and no auth (auth is excluded by the brief), so cost is bounded per request and unbounded per client — anyone who can reach `/chat` can spend money in a loop. The same gap makes `/approve` reachable by anyone holding a token, which is why the token is single-side-effect (at most one `ApprovalEvent` per proposal, identical retries returning the same receipt), short-lived, and bound to the exact payload rather than being a bearer credential for the endpoint as a whole. Both are accepted limitations of a local demo, not oversights: a per-IP limiter is the first thing to add before this faces a network.
 
 ## 5. Retrieval design
 
@@ -166,7 +181,7 @@ Embeddings plus cosine similarity. Anthropic ships no embeddings endpoint, so a 
 
 **Dimension validation.** Cached corpus vectors are validated on load — non-empty, finite values, one consistent dimensionality, one vector per chunk — and a cache failing those checks is rebuilt from the provider rather than trusted (malformed provider output is never cached). The `Retriever` derives one expected embedding dimension from the corpus and rejects any query vector that does not match it exactly, and `cosine()` itself refuses mismatched lengths rather than letting `zip()` truncate silently. All of it surfaces as the typed embedding error → structured 503.
 
-Vectors are cached to `data/embeddings.json` keyed by the corpus SHA-256. A cache hit skips the network on second boot; a corpus change invalidates the cache automatically. The committed cache holds real `text-embedding-3-small` vectors for the current corpus — which is also a live-boot dependency worth knowing about: **editing any file under `data/kb/` invalidates it and makes the next boot re-embed the whole corpus against a live key.** Do not touch the corpus without one.
+Vectors are cached to `data/embeddings.json` keyed by `embedded_sha256`, a fingerprint of the exact ordered `(chunk_id, chunk.text)` pairs sent to the provider, plus the provider/model name — never just source-document hashes, so a chunker change that alters chunk text over unchanged source bytes still misses, while a chunker refactor producing byte-identical chunk text still hits. A cache hit skips the network on second boot; any change to the embedded text invalidates the cache automatically. The committed cache holds real `text-embedding-3-small` vectors for the current corpus — which is also a live-boot dependency worth knowing about: **editing any file under `data/kb/` invalidates it and makes the next boot re-embed the whole corpus against a live key.** Do not touch the corpus without one.
 
 **Where warranty rules live: both places, deliberately.** Rules are versioned config in `tools/warranty.py` (`RULE_VERSION`); the KB docs describe the same windows in prose. An eval asserts the two agree. This is the cheapest available demonstration that doc/code drift is a real failure mode and that we test for it.
 
@@ -206,7 +221,7 @@ Each is something an interviewer might expect. Each has a one-line justification
 *Mitigation:* a hard ladder — one repair, then one escalation, then structured failure. Maximum three model calls per request, enforced by a counter and asserted in tests.
 
 **5. Silent retrieval degradation** — a stale embedding cache or provider swap makes every score garbage while the API still returns 200s.
-*Mitigation:* the cache is keyed by corpus SHA-256, the score floor converts junk into an honest refusal, and the `must_refuse` / `grounded_answer` evals fail loudly rather than quietly.
+*Mitigation:* the cache is fingerprinted over the exact embedded chunk text, the score floor converts junk into an honest refusal, and the `must_refuse` / `grounded_answer` evals fail loudly rather than quietly.
 
 ## 8. Open decisions
 

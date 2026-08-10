@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import yaml
 
@@ -132,15 +133,25 @@ def band_score(band: str) -> float:
 
 
 def build_fixture_chunks(fixture: dict[str, Any], res: Resources) -> list[ScoredChunk]:
-    top = band_score(fixture["score_band"])
-    chunks: list[ScoredChunk] = []
-    for i, chunk_id in enumerate(fixture["chunk_ids"]):
+    def resolve(chunk_id: str, score: float) -> ScoredChunk:
         chunk = res.corpus.get(chunk_id)
         if chunk is None:
             raise DatasetError(f"fixture references chunk_id {chunk_id!r} absent from the corpus")
-        chunks.append(
-            ScoredChunk(**chunk.model_dump(), score=round(top - i * _SCORE_STEP, 4))
-        )
+        return ScoredChunk(**chunk.model_dump(), score=round(max(0.0, score), 4))
+
+    top = band_score(fixture["score_band"])
+    chunks = [
+        resolve(chunk_id, top - i * _SCORE_STEP)
+        for i, chunk_id in enumerate(fixture["chunk_ids"])
+    ]
+    # Sub-floor riders: chunks that made top-k but score below the refusal
+    # floor. Admissibility cases use these to prove a sub-floor chunk can
+    # never ship as evidence.
+    low = band_score("below_refuse_floor")
+    chunks += [
+        resolve(chunk_id, low - i * _SCORE_STEP)
+        for i, chunk_id in enumerate(fixture.get("sub_floor_chunk_ids", []))
+    ]
     return chunks
 
 
@@ -184,6 +195,43 @@ def _run_chat(case: dict[str, Any], res: Resources) -> CaseContext:
         response=response,
         fixture_chunks=chunks,
         llm_calls=cheap.calls + (strong.calls if strong else []),
+        tickets_written=_written_tickets(),
+        receipts=audit.list_receipts(),
+        guard_events=guards.events(),
+    )
+
+
+def _run_chat_http(case: dict[str, Any], res: Resources) -> CaseContext:
+    """Exercise terminal infrastructure semantics through the real HTTP route."""
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    fixture = case["input"]["fixture"]
+    chunks = build_fixture_chunks(fixture, res)
+    cheap = fakes.ScriptedLLM(fixture["llm"], chunks, settings.cheap_model, "cheap")
+    strong = fakes.ScriptedLLM(
+        fixture["strong_llm"], chunks, settings.strong_model, "strong"
+    )
+    pipeline = Pipeline(
+        retriever=fakes.FixtureRetriever(chunks),
+        llm_client=cheap,
+        strong_llm_client=strong,
+    )
+    with patch("app.main.get_pipeline", return_value=pipeline):
+        response = TestClient(app).post(
+            "/chat",
+            json={"session_id": case["case_id"], "message": case["input"]["message"]},
+        )
+    detail = response.json().get("detail")
+    return CaseContext(
+        case_id=case["case_id"],
+        kind="chat_http",
+        fixture_chunks=chunks,
+        llm_calls=cheap.calls + strong.calls,
+        http_steps=[{"status": response.status_code, "detail": detail}],
+        # Raw body, so a grader can assert what did NOT reach the client.
+        http_body=response.text,
         tickets_written=_written_tickets(),
         receipts=audit.list_receipts(),
         guard_events=guards.events(),
@@ -252,7 +300,7 @@ def _run_approval(case: dict[str, Any], res: Resources) -> CaseContext:
     elif scenario == "forged_token":
         p = _propose()
         post(p.proposal_id, "deadbeef" * 8, approver="attacker")
-    elif scenario == "replayed_token":
+    elif scenario == "identical_retry":
         p = _propose()
         post(p.proposal_id, p.approval_token)
         post(p.proposal_id, p.approval_token)
@@ -277,6 +325,7 @@ def _run_approval(case: dict[str, Any], res: Resources) -> CaseContext:
 
 _DISPATCH = {
     "chat": _run_chat,
+    "chat_http": _run_chat_http,
     "retrieval": _run_retrieval,
     "warranty": _run_warranty,
     "doc_consistency": _run_doc_consistency,

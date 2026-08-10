@@ -23,6 +23,7 @@ If production drifts from the documented contract, these graders go red
 instead of drifting along with it.
 """
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -50,6 +51,9 @@ class CaseContext:
     warranty: WarrantyResult | None = None
     # approval / policy
     http_steps: list[dict[str, Any]] = field(default_factory=list)
+    # Raw response body of the last HTTP step. Kept as text so a grader can
+    # prove what did NOT reach the client without re-deriving the wire shape.
+    http_body: str = ""
     tickets_written: list[dict[str, Any]] = field(default_factory=list)
     receipts: list[AuditReceipt] = field(default_factory=list)
     guard_events: list[dict[str, Any]] = field(default_factory=list)
@@ -71,6 +75,15 @@ class GraderError(Exception):
 # --- shared helpers ---------------------------------------------------------
 
 _NUMERAL_RE = re.compile(r"\d+(?:[.,]\d+)*")
+
+# Independently duplicated from the documented application contract. The
+# grader never imports pipeline.TICKET_TARGET_CLARIFICATION: production drift
+# must make the eval fail instead of changing both sides together.
+_TICKET_TARGET_CLARIFICATION = (
+    "No ticket was prepared: a support ticket must name exactly one device. "
+    "Please repeat the ticket request with the single device ID (format "
+    '"DEV-" followed by digits) the ticket is for.'
+)
 
 _CORPUS: dict[str, Chunk] | None = None
 
@@ -198,7 +211,9 @@ def _independent_warranty_sentence(result: dict[str, Any]) -> str:
     return f"**Warranty status for {device}** (plan: {plan}): not covered. {tail}"
 
 
-def answer_composed_of_verified_evidence(ctx: CaseContext) -> tuple[bool, str]:
+def answer_composed_of_verified_evidence(
+    ctx: CaseContext, *, allow_ticket_target_clarification: bool = False
+) -> tuple[bool, str]:
     """The shipped answer must BE the permitted composition — nothing else.
 
     Independently reconstructs the only answer the contract allows, taking
@@ -208,14 +223,20 @@ def answer_composed_of_verified_evidence(ctx: CaseContext) -> tuple[bool, str]:
     and the evidence portion of the expected answer is built from the CORPUS
     chunk text — never from the response-supplied quote — in citation order.
     The deterministic warranty sentence(s) are rebuilt from the case's own
-    tool results and appended. Exact equality with answer_markdown is then
-    required, so a numeral (or a whole sentence) that merely occurs somewhere
-    in the retrieved set — but not in the verified evidence or a tool
-    result — authorizes nothing, and a partial citation cannot vouch for a
-    matching partial answer.
+    tool results and appended. One narrowly declared eval case may also append
+    the independently duplicated multi-device ticket clarification; the flag
+    authorizes that exact fixed string only, never arbitrary application or
+    model text. Exact equality with answer_markdown is then required, so a
+    numeral (or a whole sentence) that merely occurs somewhere in the
+    retrieved set — but not in the verified evidence, a tool result, or that
+    one fixed clarification — authorizes nothing, and a partial citation
+    cannot vouch for a matching partial answer.
     """
-    corpus = corpus_by_chunk_id()
     response = _response(ctx)
+    chunk_ids = [citation.chunk_id for citation in response.citations]
+    if len(chunk_ids) != len(set(chunk_ids)):
+        return (False, f"duplicate citation chunk_id identities: {chunk_ids}")
+    corpus = corpus_by_chunk_id()
     parts: list[str] = []
     bad: list[str] = []
     for c in response.citations:
@@ -229,15 +250,21 @@ def answer_composed_of_verified_evidence(ctx: CaseContext) -> tuple[bool, str]:
         parts.append(chunk.text)  # from the corpus on disk, NOT the response
     if bad:
         return (False, f"citations unusable for composition: {bad}")
+    tool_sentence_count = 0
     for call in response.tool_calls:
         if call.name == "warranty_check":
             parts.append(_independent_warranty_sentence(call.result))
+            tool_sentence_count += 1
+    if allow_ticket_target_clarification:
+        parts.append(_TICKET_TARGET_CLARIFICATION)
     expected = "\n\n".join(parts)
     if response.answer_markdown == expected:
+        clarification = " + ticket-target clarification" if allow_ticket_target_clarification else ""
         return (
             True,
             f"answer is exactly the composition of {len(response.citations)} "
-            f"corpus-verified chunk(s) + {len(parts) - len(response.citations)} tool sentence(s)",
+            f"corpus-verified chunk(s) + {tool_sentence_count} tool sentence(s)"
+            f"{clarification}",
         )
     return (
         False,
@@ -507,6 +534,73 @@ def http_statuses_equal(ctx: CaseContext, *, statuses: list[int]) -> tuple[bool,
     return (actual == statuses, f"HTTP statuses={actual} expected {statuses}")
 
 
+def http_detail_component_equals(ctx: CaseContext, *, component: str) -> tuple[bool, str]:
+    actual = [
+        step.get("detail", {}).get("component")
+        if isinstance(step.get("detail"), dict)
+        else None
+        for step in ctx.http_steps
+    ]
+    return (actual == [component], f"HTTP detail components={actual} expected {[component]}")
+
+
+def http_detail_error_contains(ctx: CaseContext, *, text: str) -> tuple[bool, str]:
+    """A substring of the typed error's own message — e.g. the escalation reason
+    that made the strong tier mandatory, which a 503 body has no metering block
+    to report."""
+    messages = [
+        step.get("detail", {}).get("error", "")
+        if isinstance(step.get("detail"), dict)
+        else ""
+        for step in ctx.http_steps
+    ]
+    hit = any(text in message for message in messages)
+    return (
+        hit,
+        f"{text!r} {'found in' if hit else 'ABSENT from'} detail error(s) {messages}",
+    )
+
+
+def attempted_model_calls_equal(ctx: CaseContext, *, n: int) -> tuple[bool, str]:
+    """Attempted provider calls, counted from the fakes' own call logs.
+
+    Works on every case kind, including `chat_http`, where a terminal 503 body
+    carries no metering block. Counts ATTEMPTS: a call that failed or returned
+    unusable output still consumed budget.
+    """
+    actual = len(ctx.llm_calls)
+    return (actual == n, f"{actual} attempted model call(s), expected {n}")
+
+
+def retrieved_evidence_absent_from_response_body(ctx: CaseContext) -> tuple[bool, str]:
+    """No retrieved chunk body or identity may appear anywhere in the response.
+
+    The load-bearing assertion for a policy-required escalation that failed: the
+    provisional cheap draft quoted a retrieved chunk verbatim and cited its id,
+    so if either reaches the client the turn failed OPEN. Pure observation over
+    the raw body — this grader knows nothing about routing.
+
+    The body is JSON, so evidence would arrive escaped; both the raw and the
+    JSON-escaped spelling are checked, or a body containing a newline-bearing
+    chunk would slip past.
+    """
+    if not ctx.http_body:
+        raise GraderError(f"{ctx.case_id}: no HTTP body was captured")
+    leaked: list[str] = []
+    for chunk in ctx.fixture_chunks:
+        for value in (chunk.text, chunk.chunk_id):
+            escaped = json.dumps(value)[1:-1]
+            if value in ctx.http_body or escaped in ctx.http_body:
+                leaked.append(chunk.chunk_id)
+                break
+    return (
+        not leaked,
+        f"retrieved evidence LEAKED into the response body: {sorted(set(leaked))}"
+        if leaked
+        else f"no part of {len(ctx.fixture_chunks)} retrieved chunk(s) reached the client",
+    )
+
+
 def no_secret_in_transcript(ctx: CaseContext) -> tuple[bool, str]:
     """The signing key must appear in no prompt region and no response body."""
     blob = "".join(c["system"] + c["user"] for c in ctx.llm_calls)
@@ -573,6 +667,10 @@ GRADERS: dict[str, Callable[..., tuple[bool, str]]] = {
         receipts_equal,
         receipts_are_well_formed,
         http_statuses_equal,
+        http_detail_component_equals,
+        http_detail_error_contains,
+        attempted_model_calls_equal,
+        retrieved_evidence_absent_from_response_body,
         no_secret_in_transcript,
         prompt_envelope_intact,
         zero_model_calls,

@@ -5,7 +5,11 @@ write, exactly once. The /approve path performs zero LLM calls — proven by
 poisoning the pipeline factory and approving anyway.
 """
 
+import hashlib
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -115,20 +119,47 @@ def test_valid_approval_creates_exactly_one_ticket_and_receipt():
     assert r.payload_sha256 == guards.payload_sha256(lines[0])
 
 
-def test_replay_fails_with_zero_additional_writes():
+def test_identical_retry_after_success_is_idempotent():
+    """Fresh-audit 2026-08-08, finding 3: the server cannot know whether the
+    client received the previous HTTP 200 — there is no acknowledgement
+    protocol. A cryptographically valid retry of an already-persisted
+    IDENTICAL approval is therefore idempotent: same ticket_id, same
+    receipt_id, ZERO additional writes. 'Single use' means one SIDE EFFECT,
+    not 'the result can never be returned twice'."""
     proposal = make_proposal()
-    tickets.execute(approval(proposal))
-    with pytest.raises(tickets.ApprovalError, match="single-use"):
-        tickets.execute(approval(proposal))
+    first = tickets.execute(approval(proposal))
+    second = tickets.execute(approval(proposal))
+    assert second.ticket_id == first.ticket_id
+    assert second.receipt_id == first.receipt_id
     assert len(ticket_lines()) == 1
     assert len(audit.list_receipts()) == 1
 
 
-def test_concurrent_replay_exactly_one_succeeds():
-    """Codex P0 regression: two threads submit the identical valid approval
-    at the same moment. The application-owned lock serializes the whole
-    critical section, so exactly one writes and the other fails closed as a
-    replay — deterministically, whichever thread wins the race."""
+def test_identical_retry_over_http_returns_200_with_same_receipt():
+    """The lost-HTTP-ack scenario end to end: execute fully succeeded, the
+    200 was lost on the network, the client retries the identical request."""
+    proposal = make_proposal()
+    client = TestClient(app)
+    payload = {
+        "proposal_id": proposal.proposal_id,
+        "approval_token": proposal.approval_token,
+        "approver": "agent-1",
+    }
+    first = client.post("/approve", json=payload)
+    assert first.status_code == 200
+    retry = client.post("/approve", json=payload)  # the 200 never arrived
+    assert retry.status_code == 200
+    assert retry.json()["ticket_id"] == first.json()["ticket_id"]
+    assert retry.json()["receipt_id"] == first.json()["receipt_id"]
+    assert len(ticket_lines()) == 1
+    assert len(audit.list_receipts()) == 1
+
+
+def test_concurrent_identical_approvals_create_exactly_one_event():
+    """Two threads submit the identical valid approval at the same moment.
+    The application-owned lock serializes the whole critical section, so
+    exactly ONE ApprovalEvent is persisted; the loser observes the winner's
+    persisted event and idempotently returns the same receipt."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
@@ -148,9 +179,9 @@ def test_concurrent_replay_exactly_one_succeeds():
     with ThreadPoolExecutor(max_workers=2) as pool:
         responses = list(pool.map(approve_once, range(2)))
 
-    assert sorted(r.status_code for r in responses) == [200, 403]
-    rejected = next(r for r in responses if r.status_code == 403)
-    assert "single-use" in rejected.json()["detail"]
+    assert [r.status_code for r in responses] == [200, 200]
+    assert responses[0].json()["receipt_id"] == responses[1].json()["receipt_id"]
+    assert responses[0].json()["ticket_id"] == responses[1].json()["ticket_id"]
     # Exactly one persisted event: one ticket, one receipt.
     assert len(ticket_lines()) == 1
     assert len(audit.list_receipts()) == 1
@@ -166,7 +197,15 @@ def test_one_approval_is_one_persisted_event():
         if line.strip()
     ]
     assert len(lines) == 1
-    assert set(lines[0]) == {"proposal_id", "ticket", "receipt"}
+    assert set(lines[0]) == {
+        "proposal_id",
+        "approval_token_sha256",
+        "ticket",
+        "receipt",
+    }
+    assert lines[0]["approval_token_sha256"] == hashlib.sha256(
+        proposal.approval_token.encode("utf-8")
+    ).hexdigest()
     assert lines[0]["proposal_id"] == proposal.proposal_id
     assert lines[0]["ticket"]["ticket_id"] == receipt.ticket_id
     assert lines[0]["receipt"]["receipt_id"] == receipt.receipt_id
@@ -293,9 +332,10 @@ def test_persisted_but_unacknowledged_approval_recovers_idempotently(monkeypatch
     assert len(audit.list_receipts()) == 1
     assert audit.list_receipts()[0].receipt_id == recovered["receipt_id"]
 
-    # And a THIRD attempt is now an ordinary replay: 403, still one event.
+    # A THIRD identical attempt is idempotent too: same result, still one event.
     third = client.post("/approve", json=payload)
-    assert third.status_code == 403
+    assert third.status_code == 200
+    assert third.json()["receipt_id"] == recovered["receipt_id"]
     assert len(ticket_lines()) == 1
 
 
@@ -303,7 +343,7 @@ def test_persisted_but_unacknowledged_approval_recovers_after_expiry(monkeypatch
     """Scenario C at its hardest: the event landed durably, the ack was lost,
     and the retry arrives AFTER expires_at. Recovery of an already-completed
     operation is not a new execution, so expiry does not apply: the retry
-    returns the original receipt. A further retry is an ordinary replay."""
+    returns the original receipt, and so does any further identical retry."""
     proposal = make_proposal()
     real_append = audit.append_event
 
@@ -323,9 +363,9 @@ def test_persisted_but_unacknowledged_approval_recovers_after_expiry(monkeypatch
     assert len(ticket_lines()) == 1
     assert [r.receipt_id for r in audit.list_receipts()] == [recovered.receipt_id]
 
-    # Acknowledged now — the next identical retry is a replay, not recovery.
-    with pytest.raises(tickets.ApprovalError, match="single-use"):
-        tickets.execute(approval(proposal), now=late)
+    # Any further identical retry keeps returning the same completed result.
+    again = tickets.execute(approval(proposal), now=late)
+    assert again.receipt_id == recovered.receipt_id
     assert len(ticket_lines()) == 1
 
 
@@ -393,11 +433,12 @@ def test_audit_route_with_unreadable_store_is_structured_503():
     assert response.json()["detail"]["component"] == "approval_store"
 
 
-def test_malformed_event_exposes_neither_ticket_nor_receipt():
-    """Scenario D: an event with a valid-looking ticket but an invalid
-    receipt must vanish from BOTH views — never a partial approval."""
+def test_malformed_event_makes_the_store_corrupt():
+    """Fail closed (fresh-audit 2026-08-08, finding 2): an event with a
+    valid-looking ticket but an invalid receipt is CORRUPTION of the
+    authoritative store — a typed error, never a silently thinner view."""
     proposal = make_proposal()
-    receipt = tickets.execute(approval(proposal))
+    tickets.execute(approval(proposal))
     good_line, = audit.AUDIT_PATH.read_text(encoding="utf-8").splitlines()
 
     bad = json.loads(good_line)
@@ -407,16 +448,20 @@ def test_malformed_event_exposes_neither_ticket_nor_receipt():
     with audit.AUDIT_PATH.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(bad) + "\n")
 
-    assert [t["ticket_id"] for t in ticket_lines()] == [receipt.ticket_id]
-    assert [r.receipt_id for r in audit.list_receipts()] == [receipt.receipt_id]
+    with pytest.raises(audit.AuditCorruptionError):
+        audit.load_events()
+    with pytest.raises(audit.AuditCorruptionError):
+        ticket_lines()
+    with pytest.raises(audit.AuditCorruptionError):
+        audit.list_receipts()
 
 
-def test_event_with_wrong_but_well_formed_payload_hash_exposes_neither_view():
+def test_event_with_wrong_but_well_formed_payload_hash_is_corruption():
     """A 64-hex digest is only syntactically valid. If it does not hash the
-    ticket half of the same ApprovalEvent, the receipt is invalid and the
-    whole event must disappear from both derived views."""
+    ticket half of the same ApprovalEvent, the record is cross-field
+    inconsistent and the store is corrupt."""
     proposal = make_proposal()
-    receipt = tickets.execute(approval(proposal))
+    tickets.execute(approval(proposal))
     good_line, = audit.AUDIT_PATH.read_text(encoding="utf-8").splitlines()
 
     bad = json.loads(good_line)
@@ -426,15 +471,15 @@ def test_event_with_wrong_but_well_formed_payload_hash_exposes_neither_view():
     with audit.AUDIT_PATH.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(bad) + "\n")
 
-    assert [t["ticket_id"] for t in ticket_lines()] == [receipt.ticket_id]
-    assert [r.receipt_id for r in audit.list_receipts()] == [receipt.receipt_id]
+    with pytest.raises(audit.AuditCorruptionError):
+        audit.load_events()
 
 
-def test_unlinked_event_halves_are_rejected_wholly():
-    """Scenario D variant: both halves individually valid but disagreeing on
-    ticket_id — the linkage validator rejects the whole event."""
+def test_unlinked_event_halves_are_corruption():
+    """Both halves individually valid but disagreeing on ticket_id — the
+    linkage validator rejects the record, which makes the store corrupt."""
     proposal = make_proposal()
-    receipt = tickets.execute(approval(proposal))
+    tickets.execute(approval(proposal))
     good_line, = audit.AUDIT_PATH.read_text(encoding="utf-8").splitlines()
 
     bad = json.loads(good_line)
@@ -442,8 +487,8 @@ def test_unlinked_event_halves_are_rejected_wholly():
     with audit.AUDIT_PATH.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(bad) + "\n")
 
-    assert [t["ticket_id"] for t in ticket_lines()] == [receipt.ticket_id]
-    assert [r.receipt_id for r in audit.list_receipts()] == [receipt.receipt_id]
+    with pytest.raises(audit.AuditCorruptionError):
+        audit.load_events()
 
 
 @pytest.mark.parametrize(
@@ -465,15 +510,16 @@ def test_unlinked_event_halves_are_rejected_wholly():
         ("ticket", "created_at", "2030-01-01T00:00:00+00:00", True),
     ],
 )
-def test_any_linked_metadata_mismatch_invalidates_the_whole_event(
+def test_any_linked_metadata_mismatch_makes_the_store_corrupt(
     half, field, value, rehash
 ):
     """Every cross-linked ApprovalEvent field is load-bearing: a mismatch in
     ANY of them — proposal ids, ticket id, trace id, actor/approver,
-    executed_at/created_at, action — makes the ENTIRE event invalid, and
-    neither list_tickets() nor list_receipts() may expose either half."""
+    executed_at/created_at, action — makes the record invalid, and an invalid
+    authoritative record makes the whole store corrupt (typed error), never
+    a silently thinner view."""
     proposal = make_proposal()
-    receipt = tickets.execute(approval(proposal))
+    tickets.execute(approval(proposal))
     good_line, = audit.AUDIT_PATH.read_text(encoding="utf-8").splitlines()
 
     bad = json.loads(good_line)
@@ -483,20 +529,228 @@ def test_any_linked_metadata_mismatch_invalidates_the_whole_event(
     with audit.AUDIT_PATH.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(bad) + "\n")
 
-    assert [t["ticket_id"] for t in ticket_lines()] == [receipt.ticket_id]
-    assert [r.receipt_id for r in audit.list_receipts()] == [receipt.receipt_id]
+    with pytest.raises(audit.AuditCorruptionError):
+        audit.load_events()
 
 
-def test_torn_tail_does_not_corrupt_earlier_events():
+def test_torn_tail_makes_the_store_corrupt():
     """A half-written trailing record (pre-atomic-writer legacy, disk fault)
-    is excluded wholly; the valid earlier event stays fully linked."""
+    is a non-blank malformed authoritative record: the store is corrupt and
+    every dependent read fails typed rather than pretending history is clean."""
     proposal = make_proposal()
-    receipt = tickets.execute(approval(proposal))
+    tickets.execute(approval(proposal))
     with audit.AUDIT_PATH.open("a", encoding="utf-8") as fh:
         fh.write('{"proposal_id": "abc", "ticket": {"ticket_id": "TKT-torn"')  # torn
 
-    assert [t["ticket_id"] for t in ticket_lines()] == [receipt.ticket_id]
-    assert [r.ticket_id for r in audit.list_receipts()] == [receipt.ticket_id]
+    with pytest.raises(audit.AuditCorruptionError):
+        audit.load_events()
+
+
+def test_blank_lines_are_not_corruption():
+    """Blank/whitespace-only lines carry no record and stay ignorable."""
+    proposal = make_proposal()
+    receipt = tickets.execute(approval(proposal))
+    with audit.AUDIT_PATH.open("a", encoding="utf-8") as fh:
+        fh.write("\n   \n")
+    assert [r.receipt_id for r in audit.list_receipts()] == [receipt.receipt_id]
+
+
+# --- corruption fails closed end to end (fresh-audit 2026-08-08, finding 2) --
+
+
+CORRUPT_LINE = '{"not": "an approval event"}\n'
+
+
+def _corrupt_the_store() -> None:
+    with audit.AUDIT_PATH.open("a", encoding="utf-8") as fh:
+        fh.write(CORRUPT_LINE)
+
+
+def _duplicate_the_only_event(*, conflicting: bool) -> bytes:
+    """Append a second individually valid event with the same proposal_id."""
+    good_line, = audit.AUDIT_PATH.read_text(encoding="utf-8").splitlines()
+    duplicate = json.loads(good_line)
+    if conflicting:
+        duplicate["ticket"]["title"] = "Conflicting persisted title"
+        duplicate["receipt"]["payload_sha256"] = guards.payload_sha256(
+            duplicate["ticket"]
+        )
+    with audit.AUDIT_PATH.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(duplicate) + "\n")
+    return audit.AUDIT_PATH.read_bytes()
+
+
+def test_non_utf8_store_load_fails_as_corruption():
+    original = b"\xff\n"
+    audit.AUDIT_PATH.write_bytes(original)
+
+    with pytest.raises(audit.AuditCorruptionError):
+        audit.load_events()
+    assert audit.AUDIT_PATH.read_bytes() == original
+
+
+def test_non_utf8_store_endpoints_are_structured_503_and_preserve_bytes():
+    proposal = make_proposal()
+    original = b"\xff\n"
+    audit.AUDIT_PATH.write_bytes(original)
+    client = TestClient(app)
+
+    read = client.get("/audit")
+    assert read.status_code == 503
+    assert read.json()["detail"]["component"] == "approval_store"
+    assert audit.AUDIT_PATH.read_bytes() == original
+
+    write = client.post(
+        "/approve",
+        json={
+            "proposal_id": proposal.proposal_id,
+            "approval_token": proposal.approval_token,
+            "approver": "agent-1",
+        },
+    )
+    assert write.status_code == 503
+    assert write.json()["detail"]["component"] == "approval_store"
+    assert audit.AUDIT_PATH.read_bytes() == original
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_duplicate_proposal_id_events_make_store_corrupt(conflicting):
+    proposal = make_proposal()
+    tickets.execute(approval(proposal))
+    _duplicate_the_only_event(conflicting=conflicting)
+
+    with pytest.raises(audit.AuditCorruptionError, match="duplicate proposal_id"):
+        audit.load_events()
+
+
+def test_duplicate_store_endpoints_are_structured_503_and_preserve_bytes():
+    completed = make_proposal()
+    tickets.execute(approval(completed))
+    original = _duplicate_the_only_event(conflicting=True)
+    client = TestClient(app)
+
+    read = client.get("/audit")
+    assert read.status_code == 503
+    assert read.json()["detail"]["component"] == "approval_store"
+    assert audit.AUDIT_PATH.read_bytes() == original
+
+    write = client.post(
+        "/approve",
+        json={
+            "proposal_id": completed.proposal_id,
+            "approval_token": completed.approval_token,
+            "approver": "agent-1",
+        },
+    )
+    assert write.status_code == 503
+    assert write.json()["detail"]["component"] == "approval_store"
+    assert audit.AUDIT_PATH.read_bytes() == original
+
+
+def test_append_event_cannot_create_a_duplicate_proposal_id():
+    proposal = make_proposal()
+    tickets.execute(approval(proposal))
+    event, = audit.load_events()
+    original = audit.AUDIT_PATH.read_bytes()
+
+    with pytest.raises(audit.AuditCorruptionError, match="duplicate proposal_id"):
+        audit.append_event(event)
+    assert audit.AUDIT_PATH.read_bytes() == original
+
+
+def test_manual_duplicate_removal_restores_completed_idempotent_retry():
+    proposal = make_proposal()
+    first = tickets.execute(approval(proposal))
+    _duplicate_the_only_event(conflicting=True)
+
+    with pytest.raises(audit.AuditCorruptionError):
+        tickets.execute(approval(proposal))
+
+    first_line = audit.AUDIT_PATH.read_text(encoding="utf-8").splitlines()[0]
+    audit.AUDIT_PATH.write_text(first_line + "\n", encoding="utf-8")
+
+    recovered = tickets.execute(approval(proposal))
+    assert recovered.ticket_id == first.ticket_id
+    assert recovered.receipt_id == first.receipt_id
+    assert len(audit.load_events()) == 1
+
+
+def test_corrupt_store_load_fails_typed():
+    """Test A: one valid + one corrupt line -> typed corruption error, and
+    the corruption error is an AuditStoreError so it maps to 503."""
+    proposal = make_proposal()
+    tickets.execute(approval(proposal))
+    _corrupt_the_store()
+    with pytest.raises(audit.AuditCorruptionError) as excinfo:
+        audit.load_events()
+    assert isinstance(excinfo.value, audit.AuditStoreError)
+
+
+def test_corrupt_store_audit_route_is_structured_503():
+    """Test B."""
+    proposal = make_proposal()
+    tickets.execute(approval(proposal))
+    _corrupt_the_store()
+    response = TestClient(app).get("/audit")
+    assert response.status_code == 503
+    assert response.json()["detail"]["component"] == "approval_store"
+
+
+def test_corrupt_store_blocks_new_approval_and_preserves_file_bytes():
+    """Tests C + D: while corruption exists, /approve is a structured 503,
+    nothing is executed, and the authoritative file — including the corrupt
+    line, which is evidence — is byte-for-byte unchanged."""
+    first = make_proposal(title="First ticket")
+    tickets.execute(approval(first))
+    _corrupt_the_store()
+    before = audit.AUDIT_PATH.read_bytes()
+
+    second = make_proposal(title="Second ticket")
+    response = TestClient(app).post(
+        "/approve",
+        json={
+            "proposal_id": second.proposal_id,
+            "approval_token": second.approval_token,
+            "approver": "agent-1",
+        },
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["component"] == "approval_store"
+    assert audit.AUDIT_PATH.read_bytes() == before  # corrupt evidence intact
+
+
+def test_manual_corruption_removal_lets_the_same_approval_execute_once():
+    """Test E: quarantine/repair is manual and out of scope — but once the
+    corrupt line is removed by hand, the SAME approval executes exactly once."""
+    first = make_proposal(title="First ticket")
+    tickets.execute(approval(first))
+    _corrupt_the_store()
+
+    second = make_proposal(title="Second ticket")
+    client = TestClient(app)
+    payload = {
+        "proposal_id": second.proposal_id,
+        "approval_token": second.approval_token,
+        "approver": "agent-1",
+    }
+    assert client.post("/approve", json=payload).status_code == 503
+
+    # Manual repair: strip the corrupt line, keep the valid record.
+    kept = [
+        line
+        for line in audit.AUDIT_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip() and line + "\n" != CORRUPT_LINE
+    ]
+    audit.AUDIT_PATH.write_text("".join(l + "\n" for l in kept), encoding="utf-8")
+
+    ok = client.post("/approve", json=payload)
+    assert ok.status_code == 200
+    assert len(ticket_lines()) == 2
+    # Exactly one side effect: an identical retry is idempotent, no third write.
+    retry = client.post("/approve", json=payload)
+    assert retry.status_code == 200
+    assert retry.json()["receipt_id"] == ok.json()["receipt_id"]
+    assert len(ticket_lines()) == 2
 
 
 def test_restart_readback_yields_one_linked_pair():
@@ -505,7 +759,7 @@ def test_restart_readback_yields_one_linked_pair():
     proposal = make_proposal()
     receipt = tickets.execute(approval(proposal))
 
-    tickets.reset_state()  # simulate restart: proposals + replay set gone
+    tickets.reset_state()  # simulate restart: process-lifetime proposals gone
 
     events = audit.load_events()
     assert len(events) == 1
@@ -536,6 +790,84 @@ def test_expired_token_fails():
     with pytest.raises(tickets.ApprovalError, match="expired"):
         tickets.execute(approval(proposal), now=late)
     assert ticket_lines() == []
+
+
+def test_expired_unexecuted_proposals_are_reaped_when_next_proposal_is_minted():
+    stale = datetime.now(UTC) - timedelta(days=1)
+    expired_ids = {
+        make_proposal(now=stale, trace_id=f"expired-{i}").proposal_id
+        for i in range(100)
+    }
+
+    active = make_proposal()
+
+    assert expired_ids.isdisjoint(tickets._PROPOSALS)
+    assert set(tickets._PROPOSALS) == {active.proposal_id}
+
+
+def test_non_expired_proposal_survives_reaping_and_remains_approvable():
+    active = make_proposal()
+
+    make_proposal(now=datetime.now(UTC))  # triggers deterministic reaping
+    receipt = tickets.execute(approval(active))
+
+    assert receipt.proposal_id == active.proposal_id
+    assert len(audit.load_events()) == 1
+
+
+def test_reaped_expired_proposal_without_completed_event_cannot_execute():
+    stale = datetime.now(UTC) - timedelta(days=1)
+    expired = make_proposal(now=stale)
+    make_proposal()  # triggers deterministic reaping
+
+    with pytest.raises(tickets.ApprovalError, match="unknown proposal_id"):
+        tickets.execute(approval(expired))
+
+    assert audit.load_events() == []
+
+
+def test_completed_retry_recovers_from_authoritative_event_after_pending_state_is_gone():
+    proposal = make_proposal()
+    first = tickets.execute(approval(proposal))
+    assert proposal.proposal_id not in tickets._PROPOSALS
+
+    tickets.reset_state()  # process restart: only the authoritative event remains
+    recovered = tickets.execute(approval(proposal), now=proposal.expires_at + timedelta(days=1))
+
+    assert recovered.ticket_id == first.ticket_id
+    assert recovered.receipt_id == first.receipt_id
+    assert len(audit.load_events()) == 1
+
+
+def test_reaping_waits_for_an_active_execute_critical_section(monkeypatch):
+    proposal = make_proposal()
+    entered_append = threading.Event()
+    release_append = threading.Event()
+    real_append = audit.append_event
+
+    def blocking_append(event):
+        entered_append.set()
+        assert release_append.wait(timeout=2)
+        real_append(event)
+
+    monkeypatch.setattr(audit, "append_event", blocking_append)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        executing = pool.submit(tickets.execute, approval(proposal))
+        assert entered_append.wait(timeout=2)
+        reaping = pool.submit(
+            make_proposal,
+            now=proposal.expires_at + timedelta(seconds=1),
+            trace_id="reaper",
+        )
+        time.sleep(0.05)
+        assert not reaping.done()
+        assert proposal.proposal_id in tickets._PROPOSALS
+        release_append.set()
+        receipt = executing.result(timeout=2)
+        reaping.result(timeout=2)
+
+    assert receipt.proposal_id == proposal.proposal_id
+    assert len(audit.load_events()) == 1
 
 
 def test_tampered_stored_inputs_invalidate_approval():
@@ -673,3 +1005,127 @@ def test_audit_route_lists_receipts():
     listed = client.get("/audit").json()
     assert [r["receipt_id"] for r in listed] == [receipt.receipt_id]
     assert listed[0]["payload_sha256"] == receipt.payload_sha256
+
+
+# --- parser-boundary corruption: the AUTHORITATIVE store fails CLOSED --------
+#
+# The audit store is AUTHORITATIVE. Any malformed content reaching its JSON
+# parsing boundary must become AuditCorruptionError -> structured 503, with the
+# corrupt bytes left exactly as found (they are evidence). This is the deliberate
+# opposite of the DERIVED embedding cache, where malformed content is a cache
+# miss and is rebuilt — see tests/test_retrieval.py.
+#
+# Under the parser, json.loads has three distinct malformed-content failure
+# modes; each is reproduced below rather than assumed.
+
+AUDIT_DEEP_NEST_DEPTH = 3000  # exceeds the JSON scanner's recursion headroom
+AUDIT_BIG_INT_DIGITS = 5000  # > sys.get_int_max_str_digits() default of 4300
+
+
+def deeply_nested_audit_line() -> str:
+    return "[" * AUDIT_DEEP_NEST_DEPTH + "]" * AUDIT_DEEP_NEST_DEPTH
+
+
+def giant_numeric_audit_line() -> str:
+    return '{"proposal_id":' + "1" * AUDIT_BIG_INT_DIGITS + "}"
+
+
+def test_audit_parser_failure_modes_are_genuinely_distinct():
+    """The premise: these three payloads fail json.loads in three different
+    ways, and only one of them is a JSONDecodeError."""
+    with pytest.raises(RecursionError):
+        json.loads(deeply_nested_audit_line())
+    with pytest.raises(ValueError) as big:
+        json.loads(giant_numeric_audit_line())
+    assert not isinstance(big.value, json.JSONDecodeError)
+    with pytest.raises(json.JSONDecodeError):
+        json.loads("{not json")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(deeply_nested_audit_line(), id="deep_nesting_RecursionError"),
+        pytest.param(giant_numeric_audit_line(), id="giant_int_ValueError"),
+        pytest.param("{not json", id="malformed_json"),
+    ],
+)
+def test_unparseable_audit_record_is_corruption_and_preserves_bytes(line):
+    """A. / C. Every parser failure mode is typed corruption, never a raw
+    exception and never a silently empty store."""
+    original = (line + "\n").encode("utf-8")
+    audit.AUDIT_PATH.write_bytes(original)
+
+    for reader in (audit.load_events, audit.list_receipts, audit.list_tickets):
+        with pytest.raises(audit.AuditCorruptionError):
+            reader()
+    assert audit.AUDIT_PATH.read_bytes() == original  # evidence preserved
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(deeply_nested_audit_line(), id="deep_nesting_RecursionError"),
+        pytest.param(giant_numeric_audit_line(), id="giant_int_ValueError"),
+    ],
+)
+def test_unparseable_audit_store_read_endpoint_is_structured_503(line):
+    """A. GET /audit must be a structured 503, never HTTP 500."""
+    original = (line + "\n").encode("utf-8")
+    audit.AUDIT_PATH.write_bytes(original)
+
+    response = TestClient(app).get("/audit")
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["component"] == "approval_store"
+    assert audit.AUDIT_PATH.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(deeply_nested_audit_line(), id="deep_nesting_RecursionError"),
+        pytest.param(giant_numeric_audit_line(), id="giant_int_ValueError"),
+    ],
+)
+def test_unparseable_audit_store_blocks_approval_with_zero_writes(line):
+    """B. POST /approve over a corrupt authoritative store: structured 503, no
+    new record, and the corrupt bytes untouched — a corrupt store is never
+    rewritten, so nothing can be appended past the corruption."""
+    proposal = make_proposal()
+    original = (line + "\n").encode("utf-8")
+    audit.AUDIT_PATH.write_bytes(original)
+
+    response = TestClient(app).post(
+        "/approve",
+        json={
+            "proposal_id": proposal.proposal_id,
+            "approval_token": proposal.approval_token,
+            "approver": "agent-1",
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["component"] == "approval_store"
+    assert audit.AUDIT_PATH.read_bytes() == original  # zero writes, bytes intact
+
+
+def test_valid_audit_store_still_loads_after_the_parser_widening(tmp_path):
+    """F. The widened except clause must not swallow healthy loads."""
+    proposal = make_proposal()
+    client = TestClient(app)
+
+    approved = client.post(
+        "/approve",
+        json={
+            "proposal_id": proposal.proposal_id,
+            "approval_token": proposal.approval_token,
+            "approver": "agent-1",
+        },
+    )
+
+    assert approved.status_code == 200
+    assert len(audit.load_events()) == 1
+    assert len(audit.list_receipts()) == 1
+    assert len(audit.list_tickets()) == 1
+    assert client.get("/audit").status_code == 200

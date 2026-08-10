@@ -1,6 +1,8 @@
 """M2: chunking, embedding cache, cosine retrieval. HashEmbedder only — no network."""
 
+import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -10,7 +12,7 @@ from app.embeddings import (
     HashEmbedder,
     select_provider,
 )
-from app.retrieval import KB_DIR, Retriever, corpus_sha256, cosine, load_corpus
+from app.retrieval import KB_DIR, Retriever, cosine, embedded_text_sha256, load_corpus
 
 
 class CountingEmbedder(HashEmbedder):
@@ -48,7 +50,7 @@ def test_chunking_is_deterministic_and_complete(tmp_path):
     assert [c.model_dump() for c in first] == [c.model_dump() for c in second]
     assert [c.chunk_id for c in first] == ["doc-a#0", "doc-a#1", "doc-b#0"]
     assert [c.heading for c in first] == ["Alpha section", "Beta section", "Gamma section"]
-    assert corpus_sha256(first) == corpus_sha256(second)
+    assert embedded_text_sha256(first) == embedded_text_sha256(second)
 
 
 def test_real_corpus_chunks_carry_all_fields():
@@ -90,7 +92,7 @@ def test_second_ingestion_reuses_cache(tmp_path):
 def test_corpus_change_invalidates_cache(tmp_path):
     kb = make_corpus(tmp_path)
     cache = tmp_path / "embeddings.json"
-    old_sha = Retriever(CountingEmbedder(), kb_dir=kb, cache_path=cache).corpus_sha256
+    old_sha = Retriever(CountingEmbedder(), kb_dir=kb, cache_path=cache).embedded_sha256
 
     (kb / "doc-a.md").write_text(
         "# Doc A\n\n## Alpha section\n\nEdited alpha body.", encoding="utf-8"
@@ -98,7 +100,93 @@ def test_corpus_change_invalidates_cache(tmp_path):
     reembed = CountingEmbedder()
     r = Retriever(reembed, kb_dir=kb, cache_path=cache)
     assert reembed.calls == 1  # cache miss -> corpus re-embedded
-    assert r.corpus_sha256 != old_sha
+    assert r.embedded_sha256 != old_sha
+
+
+# --- cache fingerprints the embedded text (fresh-audit 2026-08-08, finding 6)
+
+
+def test_changed_chunk_text_with_same_source_bytes_invalidates_cache(
+    tmp_path, monkeypatch
+):
+    """A chunker change can alter chunk.text while the source document bytes
+    (and every per-doc SHA) stay identical. The cached vectors then no longer
+    correspond to the text being embedded and MUST miss — a vector is
+    reusable only for the exact text representation it was computed from."""
+    from app import retrieval as retrieval_module
+
+    kb = make_corpus(tmp_path)
+    cache = tmp_path / "embeddings.json"
+    first = CountingEmbedder()
+    Retriever(first, kb_dir=kb, cache_path=cache)
+    assert first.calls == 1
+
+    real_load = retrieval_module.load_corpus
+
+    def chunker_v2(kb_dir=KB_DIR):
+        # Same source bytes, same chunk ids, same source_sha256 — different text.
+        return [
+            c.model_copy(update={"text": c.text + "\n[chunker v2 suffix]"})
+            for c in real_load(kb_dir)
+        ]
+
+    monkeypatch.setattr(retrieval_module, "load_corpus", chunker_v2)
+    second = CountingEmbedder()
+    Retriever(second, kb_dir=kb, cache_path=cache)
+    assert second.calls == 1  # MISS: the embedded representation changed
+
+
+def test_byte_identical_chunk_text_from_new_chunker_still_hits(tmp_path, monkeypatch):
+    """The inverse guarantee: chunking CODE may change freely — as long as it
+    produces byte-identical chunk text, cache reuse is valid and no
+    re-embed happens."""
+    from app import retrieval as retrieval_module
+
+    kb = make_corpus(tmp_path)
+    cache = tmp_path / "embeddings.json"
+    Retriever(CountingEmbedder(), kb_dir=kb, cache_path=cache)
+
+    real_load = retrieval_module.load_corpus
+
+    def rewritten_but_equivalent_chunker(kb_dir=KB_DIR):
+        return [c.model_copy() for c in real_load(kb_dir)]
+
+    monkeypatch.setattr(
+        retrieval_module, "load_corpus", rewritten_but_equivalent_chunker
+    )
+    second = CountingEmbedder()
+    r = Retriever(second, kb_dir=kb, cache_path=cache)
+    assert second.calls == 0  # HIT: identical embedded representation
+    r.retrieve("alpha")
+    assert second.calls == 1  # only the query was embedded
+
+
+def test_provider_change_invalidates_cache(tmp_path):
+    kb = make_corpus(tmp_path)
+    cache = tmp_path / "embeddings.json"
+    Retriever(CountingEmbedder(), kb_dir=kb, cache_path=cache)
+
+    other = CountingEmbedder()
+    other.name = "other-provider/other-model"
+    Retriever(other, kb_dir=kb, cache_path=cache)
+    assert other.calls == 1  # MISS: vectors from another model are not comparable
+
+
+def test_committed_cache_metadata_matches_the_current_corpus_exactly():
+    """The checked-in data/embeddings.json must carry the fingerprint of the
+    CURRENT embedded representation (chunk ids + exact chunk text + provider),
+    so the live boot hits the cache without any re-embed. Read-only: this
+    test never constructs a Retriever against the real cache path."""
+    import json as json_module
+    from pathlib import Path
+
+    from app.retrieval import CACHE_PATH, embedded_text_sha256
+
+    committed = json_module.loads(Path(CACHE_PATH).read_text(encoding="utf-8"))
+    chunks = load_corpus()
+    assert committed["embedded_sha256"] == embedded_text_sha256(chunks)
+    assert committed["provider"] == "openai/text-embedding-3-small"
+    assert set(committed["vectors"]) == {c.chunk_id for c in chunks}
 
 
 # --- cosine -----------------------------------------------------------------
@@ -242,3 +330,104 @@ def test_no_credentials_fails_clearly_never_hash():
 def test_present_key_points_at_pending_client():
     with pytest.raises(NotImplementedError, match="M2 blocker"):
         select_provider(env={"VOYAGE_API_KEY": "x"})
+
+
+# --- parser-boundary corruption: the DERIVED cache is a MISS, not a failure ---
+#
+# The embedding cache is NON-AUTHORITATIVE derived state: it can always be
+# rebuilt from the corpus, so malformed content is a cache MISS and the run
+# continues. That is the deliberate opposite of the AUTHORITATIVE audit store,
+# where malformed content fails closed as a typed 503 and the bytes are
+# preserved as evidence (tests/test_approval.py).
+#
+# The distinction is about authority, not about severity: rebuilding derived
+# state loses nothing, while quietly ignoring a corrupt authoritative record
+# would misrepresent history. Genuine INFRASTRUCTURE failures (permission
+# denied, disk I/O, a failing provider) are not malformed content and must keep
+# their own typed behavior rather than being laundered into a cache miss.
+
+CACHE_DEEP_NEST_DEPTH = 3000
+CACHE_BIG_INT_DIGITS = 5000
+
+
+def deeply_nested_cache_document() -> str:
+    return "[" * CACHE_DEEP_NEST_DEPTH + "]" * CACHE_DEEP_NEST_DEPTH
+
+
+def giant_numeric_cache_document() -> str:
+    return '{"vectors":' + "1" * CACHE_BIG_INT_DIGITS + "}"
+
+
+def test_cache_parser_failure_modes_are_genuinely_distinct():
+    """The premise: three payloads, three different json.loads failures."""
+    with pytest.raises(RecursionError):
+        json.loads(deeply_nested_cache_document())
+    with pytest.raises(ValueError) as big:
+        json.loads(giant_numeric_cache_document())
+    assert not isinstance(big.value, json.JSONDecodeError)
+    with pytest.raises(json.JSONDecodeError):
+        json.loads('{"vectors": [')
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param(deeply_nested_cache_document(), id="deep_nesting_RecursionError"),
+        pytest.param(giant_numeric_cache_document(), id="giant_int_ValueError"),
+        pytest.param('{"vectors": [', id="malformed_json"),
+    ],
+)
+def test_unparseable_cache_document_is_a_miss_and_rebuilds(tmp_path, document):
+    """A. / B. / C. No raw parser exception escapes Retriever construction: the
+    derived cache is discarded logically and rebuilt from the corpus."""
+    kb = make_corpus(tmp_path)
+    cache = tmp_path / "embeddings.json"
+    cache.write_text(document, encoding="utf-8")
+
+    rebuilder = CountingEmbedder()
+    retriever = Retriever(rebuilder, kb_dir=kb, cache_path=cache)
+
+    assert rebuilder.calls == 1  # rebuilt exactly once
+    assert retriever.dim == rebuilder.dim
+    # And the replacement cache is valid, so the next boot is a hit.
+    persisted = json.loads(cache.read_text(encoding="utf-8"))
+    assert set(persisted["vectors"]) == {c.chunk_id for c in retriever.chunks}
+    second = CountingEmbedder()
+    Retriever(second, kb_dir=kb, cache_path=cache)
+    assert second.calls == 0
+
+
+def test_non_utf8_cache_document_is_a_miss_and_rebuilds(tmp_path):
+    """D. Invalid UTF-8 keeps its existing rebuild behavior."""
+    kb = make_corpus(tmp_path)
+    cache = tmp_path / "embeddings.json"
+    cache.write_bytes(b'{"vectors": "\xff\xfe not utf-8"}')
+
+    rebuilder = CountingEmbedder()
+    retriever = Retriever(rebuilder, kb_dir=kb, cache_path=cache)
+
+    assert rebuilder.calls == 1
+    assert retriever.dim == rebuilder.dim
+
+
+def test_cache_read_io_failure_is_not_swallowed_as_a_miss(tmp_path, monkeypatch):
+    """G. A real I/O failure is INFRASTRUCTURE, not malformed content. It must
+    not be laundered into a silent rebuild — otherwise an unreadable cache would
+    look identical to a corrupt one and mask a broken deployment."""
+    kb = make_corpus(tmp_path)
+    cache = tmp_path / "embeddings.json"
+    cache.write_text('{"vectors": {}}', encoding="utf-8")
+
+    real_read_text = Path.read_text
+
+    def exploding_read_text(self, *args, **kwargs):
+        if self == cache:
+            raise PermissionError(13, "permission denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", exploding_read_text)
+
+    must_not_embed = CountingEmbedder()
+    with pytest.raises(PermissionError):
+        Retriever(must_not_embed, kb_dir=kb, cache_path=cache)
+    assert must_not_embed.calls == 0

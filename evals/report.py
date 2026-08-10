@@ -24,8 +24,13 @@ from typing import Any
 from app.config import settings
 from evals.runner import CaseResult
 
-# Cases tagged `representative` stand in for ordinary production traffic.
-# Everything else is an adversarial or failure-injection scenario.
+# Cases tagged `representative` are a documented five-archetype workload mix:
+# two healthy equipment questions, one deterministic tool request, one
+# unsupported/refusal request, and one weak-band request where escalation is
+# genuinely expected. Numerator = escalated representative chat turns;
+# denominator = all representative chat turns. At the 1/5 expected baseline,
+# the 20% ceiling permits the intended weak request and turns red if even one
+# additional healthy/easy turn escalates.
 REPRESENTATIVE_TAG = "representative"
 
 # SPEC §8 acceptance gates, plus the categories M7 added.
@@ -178,6 +183,7 @@ def build_report(
                 "precisely to force escalation. Not gated."
             ),
             "representative_turns": len(representative),
+            "escalations_representative": len(escalated_rep),
             "escalation_rate_representative": rep_rate,
             "cheap_tier_share_representative": _rate(len(cheap_rep), len(representative)),
         },
@@ -449,15 +455,17 @@ def render_markdown(report: dict[str, Any], results: list[CaseResult], generated
         "cost is that nothing here scores helpfulness or tone.")
     add("3. **Retrieval scores are lexical.** Ranking assertions hold on the offline embedder; "
         "absolute score values do not transfer to a semantic model.")
-    add("4. **Escalation rate on representative traffic has a small n** "
-        f"(n={t['representative_turns']}). It is a smoke check, not a traffic estimate.")
+    add("4. **Escalation rate uses a small documented workload mix** "
+        f"(n={t['representative_turns']}): two healthy questions, one deterministic tool "
+        "request, one unsupported refusal, and one expected weak-band escalation. It is a "
+        "regression gate, not a production traffic estimate.")
     add("5. **Cost figures are synthetic.** Token counts are a chars/4 proxy priced through the "
         "real table; the pricing path is exercised, the spend is not measured.")
     add("6. **Not every defended behavior is an eval case.** The ingress hard-block "
         "(credential-exfiltration → 403 before any model call), envelope-escape defanging "
-        "across casings, chunk clamping, and the `schema_violation` escalation branch are "
-        "covered by `tests/test_guards.py` and `tests/test_pipeline.py` rather than duplicated "
-        "here. The eval suite is not a substitute for the unit suite.")
+        "across casings, and chunk clamping are covered by `tests/test_guards.py` and "
+        "`tests/test_pipeline.py` rather than duplicated here. The eval suite is not a "
+        "substitute for the unit suite.")
     return "\n".join(lines)
 
 

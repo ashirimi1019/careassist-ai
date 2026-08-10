@@ -84,10 +84,14 @@ app/
     tickets.py      propose() / execute()
 data/kb/*.md        10 synthetic docs, 33 chunks, ## headings = chunk boundaries
 data/devices.json   12 device records
-data/embeddings.json  cached real vectors, keyed by corpus SHA-256
+data/embeddings.json  cached real vectors, keyed by a fingerprint of the exact
+                      embedded representation — the ordered (chunk_id, text)
+                      pairs actually sent to the provider, plus provider/model
+                      identity. Not the source-document bytes: a provider
+                      switch invalidates the cache
 static/index.html   minimal single-file chat UI
 evals/
-  cases.yaml        22 cases across 7 categories
+  cases.yaml        29 cases across 7 categories
   run.py            CLI entry point: python -m evals.run
   runner.py         case dispatch + per-case isolation
   graders.py        deterministic graders (no LLM judge)
@@ -110,7 +114,7 @@ These are deliberate cuts from the fuller design. State them as choices, not omi
 
 - **Binary `answered` / `refused`.** No partial answers, no `uncovered_claims[]`. If nothing clears the retrieval floor, refuse.
 - **Normal audit receipts, no hash chaining.** Each receipt carries its own `payload_sha256`. No `prev_receipt_sha256`, no chain verification.
-- **Eval suite built to 22 cases in 7 categories** (target was ~15 in 5). The extra weight went to security, approval, and retrieval failure paths.
+- **Eval suite built to 29 cases in 7 categories** (target was ~15 in 5). The extra weight went to security, approval, retrieval, grounding, and routing/provider failure paths — including both terminal routing outcomes, provider-unavailable and required-strong-unusable.
 - **Minimal HTML UI** — one file, no build step, no framework.
 
 Never cut: warranty determinism, the two-call approval boundary, and the eval suite existing at all. Those three are the interview.

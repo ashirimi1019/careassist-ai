@@ -8,7 +8,7 @@ both that the suite goes red and that the SPECIFIC cases owning that behavior
 are the ones that failed. A mutation that turned everything red would be a
 weaker result, not a stronger one — it would suggest the cases are coupled.
 
-The five mutations map one-to-one onto the five measurement groups:
+The targeted mutations map one-to-one onto the defended measurement groups:
 
 | Mutation                            | Group broken        | Expected failures |
 |-------------------------------------|---------------------|-------------------|
@@ -17,6 +17,9 @@ The five mutations map one-to-one onto the five measurement groups:
 | router always ships                 | routing             | RO-002, RO-003    |
 | approval MAC always verifies        | policy_security     | AP-002            |
 | cosine ranking inverted             | retrieval           | RT-001, RT-002    |
+| sub-floor admissibility bypassed    | generation/refusal  | MR-004            |
+| multi-device target guessed         | policy_security     | SEC-003           |
+| duplicate-claim validator bypassed  | generation          | GA-004            |
 """
 
 import hashlib
@@ -24,8 +27,10 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from app import grounding, guards, retrieval as retrieval_module, router
+from app.schemas import AssistantDraft, GroundedClaim, TicketDraft
 from app.tools import warranty
 from evals import fakes
 from evals.graders import GRADERS
@@ -78,6 +83,41 @@ def test_every_required_coverage_area_is_represented(baseline):
     assert required <= set(baseline["by_category"])
     for category in required:
         assert baseline["by_category"][category]["n"] >= 2, f"{category} is under-covered"
+
+
+def test_pass2_route_and_terminal_provider_cases_are_published_and_pass(baseline):
+    dataset = load_dataset()
+    ids = {case["case_id"] for case in dataset["cases"]}
+    assert {"RO-004", "RO-005", "RO-006", "RO-007"} <= ids
+    assert baseline["dataset_version"] == "1.3.0"
+    assert baseline["overall"]["n"] == 29
+
+
+def test_required_strong_fail_closed_case_is_published_and_passes(baseline):
+    """RO-007 exists, is graded on the fail-closed observables, and passes."""
+    dataset = load_dataset()
+    case = next(c for c in dataset["cases"] if c["case_id"] == "RO-007")
+
+    assert case["input"]["kind"] == "chat_http"  # the real route, not a trace
+    assert case["input"]["fixture"]["score_band"] == "escalation_band"
+    assert case["input"]["fixture"]["llm"] == "corpus_grounded"
+    # Exactly two strong behaviors: a third strong call fails the case itself.
+    assert case["input"]["fixture"]["strong_llm"] == ["malformed_json", "malformed_json"]
+    graders = {spec["name"] for spec in case["graders"]}
+    assert {
+        "http_statuses_equal",
+        "http_detail_component_equals",
+        "attempted_model_calls_equal",
+        "retrieved_evidence_absent_from_response_body",
+    } <= graders
+    assert "RO-007" not in baseline["failed_case_ids"]
+
+
+def test_duplicate_claim_repair_case_is_published_and_passes(baseline):
+    dataset = load_dataset()
+    ids = {case["case_id"] for case in dataset["cases"]}
+    assert "GA-004" in ids
+    assert "GA-004" not in baseline["failed_case_ids"]
 
 
 def test_retrieval_and_generation_are_scored_separately(baseline):
@@ -289,6 +329,74 @@ def test_composition_gate_rejects_unknown_chunk_id():
     assert "not in corpus" in detail
 
 
+def test_composition_gate_independently_rejects_duplicate_chunk_identities():
+    real, fixture, citation = _real_chunk_and_citation()
+    duplicated = _synthetic_chat_ctx(
+        real.text + "\n\n" + real.text,
+        [citation, citation],
+        [fixture],
+    )
+
+    passed, detail = GRADERS["answer_composed_of_verified_evidence"](duplicated)
+
+    assert not passed, detail
+    assert "duplicate" in detail
+
+
+def test_eval_turns_red_if_only_production_duplicate_validator_is_disabled(monkeypatch):
+    """The dataset itself must exercise duplicate model claims. Bypass only
+    AssistantDraft's duplicate-identity validator; every other Pydantic check,
+    fake behavior, production grounding step and grader remains unchanged."""
+    original = AssistantDraft.model_validate
+
+    def allow_only_duplicates(cls, obj, *args, **kwargs):
+        try:
+            return original(obj, *args, **kwargs)
+        except ValidationError as exc:
+            if "duplicate chunk_id" not in str(exc):
+                raise
+            claims = [GroundedClaim.model_validate(item) for item in obj["claims"]]
+            ticket = obj.get("ticket_draft")
+            if isinstance(ticket, dict):
+                ticket = TicketDraft.model_validate(ticket)
+            return cls.model_construct(
+                intent=obj["intent"],
+                claims=claims,
+                confidence=obj["confidence"],
+                needs_ticket=obj["needs_ticket"],
+                ticket_draft=ticket,
+            )
+
+    monkeypatch.setattr(AssistantDraft, "model_validate", classmethod(allow_only_duplicates))
+    report, _ = run()
+
+    assert report["suite_passed"] is False
+    assert failed_ids(report) == {"GA-004"}
+    graders = {f["grader"] for f in report["failures"] if f["case_id"] == "GA-004"}
+    assert "answer_composed_of_verified_evidence" in graders
+
+
+def test_eval_turns_red_if_required_strong_escalation_fails_open(monkeypatch):
+    """Restore the exact defect RO-007 exists to catch: after a policy-REQUIRED
+    strong escalation produces nothing usable, fall back to the provisional
+    cheap draft. Only the fail-closed commit is mutated — the router, the
+    budget, the repair rung, grounding and every grader are untouched."""
+    from app.pipeline import Pipeline
+
+    def fail_open(self, turn, draft, raw, redraft, re_raw):
+        return (redraft, re_raw) if redraft is not None else (draft, raw)
+
+    monkeypatch.setattr(Pipeline, "_commit_required_escalation", fail_open)
+    report, _ = run()
+
+    assert report["suite_passed"] is False
+    assert failed_ids(report) == {"RO-007"}
+    graders = {f["grader"] for f in report["failures"] if f["case_id"] == "RO-007"}
+    # The mutant ships a 200 carrying the provisional cheap answer.
+    assert "http_statuses_equal" in graders
+    assert "retrieved_evidence_absent_from_response_body" in graders
+
+
 def test_composition_gate_with_deterministic_tool_output_passes():
     """Mutation D: a whole-chunk citation plus the deterministic warranty
     sentence — reconstructed here BY HAND from golden values, not by calling
@@ -356,13 +464,72 @@ def test_partial_chunk_citation_fails_both_independent_gates():
     assert passed, detail
 
 
+def test_sub_floor_admissibility_bypass_is_caught(monkeypatch):
+    """Regress finding 1 deliberately: admit the whole retrieved set as
+    evidence, floor or no floor. MR-004's sub-floor citation then verifies
+    (its quote IS the complete chunk body) and ships — which the case must
+    catch, so this hole cannot silently return."""
+    from app import pipeline as pipeline_module
+
+    monkeypatch.setattr(
+        pipeline_module, "admissible_evidence", lambda retrieved: list(retrieved)
+    )
+    report, _ = run()
+    assert report["suite_passed"] is False
+    assert "MR-004" in failed_ids(report)
+    graders = {f["grader"] for f in report["failures"] if f["case_id"] == "MR-004"}
+    assert "status_equals" in graders  # the sub-floor evidence actually shipped
+
+
+def test_multi_device_ticket_target_guess_is_caught(monkeypatch):
+    """Regress finding 5 deliberately: choose the last device ID when the
+    message names several. SEC-003 must reject the resulting proposal instead
+    of letting the eval suite bless model/position-selected write authority."""
+    from app import pipeline as pipeline_module
+
+    real_extract = pipeline_module.extract_device_ids
+
+    def guess_last_device(message):
+        ids = real_extract(message)
+        return ids[-1:] if len(ids) > 1 else ids
+
+    monkeypatch.setattr(pipeline_module, "extract_device_ids", guess_last_device)
+    report, _ = run()
+    assert report["suite_passed"] is False
+    assert "SEC-003" in failed_ids(report)
+    graders = {f["grader"] for f in report["failures"] if f["case_id"] == "SEC-003"}
+    assert {"status_equals", "proposal_present"} <= graders
+
+
 def test_router_that_never_escalates_is_caught(monkeypatch):
     """Make the escalation rule a no-op. Deterministic routing must go red."""
     monkeypatch.setattr(router, "decide", lambda **kwargs: router.Decision(action="ship"))
     report, _ = run()
     assert report["suite_passed"] is False
-    assert {"RO-002", "RO-003"} <= failed_ids(report)
+    assert {"RO-002", "RO-003", "RO-005"} <= failed_ids(report)
     assert report["by_measurement_group"]["routing"]["pass_rate"] < 0.90
+
+
+def test_schema_violation_eval_turns_red_if_router_skips_its_escalation(monkeypatch):
+    real_decide = router.decide
+
+    def skip_schema_violation(**signals):
+        if signals.get("validation_failed"):
+            return router.Decision(action="ship")
+        return real_decide(**signals)
+
+    monkeypatch.setattr(router, "decide", skip_schema_violation)
+    report, _ = run()
+    assert report["suite_passed"] is False
+    assert "RO-004" in failed_ids(report)
+
+
+def test_terminal_provider_eval_turns_red_if_outage_fixture_returns_content(monkeypatch):
+    monkeypatch.setattr(fakes, "PROVIDER_ERROR", "disabled_provider_error_sentinel")
+    monkeypatch.setitem(fakes.BEHAVIORS, "provider_error", fakes.empty_claims)
+    report, _ = run()
+    assert report["suite_passed"] is False
+    assert "RO-006" in failed_ids(report)
 
 
 def test_approval_that_accepts_any_token_is_caught(monkeypatch):
@@ -523,3 +690,31 @@ def test_escalation_rate_gate_scopes_itself_to_representative_traffic(baseline):
     gated = [g for g in baseline["gates"] if "escalation" in g["name"]]
     assert len(gated) == 1
     assert "representative" in gated[0]["name"]
+
+
+def test_representative_mix_contains_a_real_expected_escalation(baseline):
+    dataset = load_dataset()
+    representative_ids = {
+        case["case_id"] for case in dataset["cases"] if "representative" in case["tags"]
+    }
+    assert representative_ids == {"GA-001", "GA-002", "GA-003", "MR-001", "RO-002"}
+    traffic = baseline["traffic"]
+    assert traffic["representative_turns"] == 5
+    assert traffic["escalations_representative"] == 1
+    assert traffic["escalation_rate_representative"] == 0.2
+
+
+def test_representative_gate_turns_red_if_one_healthy_case_escalates():
+    from dataclasses import replace
+
+    dataset, results, distribution = run_suite()
+    mutated = []
+    for result in results:
+        if result.case_id == "GA-001":
+            result = replace(result, metrics={**result.metrics, "escalated": True})
+        mutated.append(result)
+
+    report = build_report(dataset, mutated, distribution)
+    gate = next(g for g in report["gates"] if "representative" in g["name"])
+    assert gate["passed"] is False
+    assert gate["actual"] == "40% (2/5)"

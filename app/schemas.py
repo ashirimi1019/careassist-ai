@@ -9,7 +9,15 @@ import json
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.config import (
+    INTENT_VALUES,
+    MAX_DRAFT_CLAIMS,
+    TICKET_SEVERITY_VALUES,
+    json_string_utf8_bytes,
+    settings,
+)
 
 Status = Literal["answered", "refused", "awaiting_approval"]
 
@@ -43,7 +51,12 @@ class Metering(StrictModel):
     escalated: bool
     escalation_reason: str | None = None  # machine-readable router.EscalationReason
     model_calls: int = Field(ge=0)  # attempted calls; failed attempts still count
-    input_tokens: int = Field(ge=0)  # summed across every successful call
+    # Summed across every attempt whose usage is KNOWN — successful calls AND
+    # responses the application then rejected (raw-byte overflow, max_tokens,
+    # refusal), because the provider billed those too. An attempt that died
+    # before any response existed (connection loss) contributes zero: that
+    # usage is genuinely unknown and is never fabricated.
+    input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
     cost_usd_estimated: float = Field(ge=0)  # per-call, at each call's model price
     latency_ms: float = Field(ge=0)  # whole-request wall clock
@@ -55,13 +68,46 @@ class Metering(StrictModel):
 # --- LLM contract — the only schema the model ever sees ---------------------
 
 
-class TicketDraft(StrictModel):
-    title: str
-    body: str
-    severity: str
+class LLMBoundaryModel(StrictModel):
+    """Provider-output boundary: primitive TYPES must match, not merely coerce.
+
+    Scoped deliberately to the three models parsed from provider JSON. The
+    provider-facing schema declares `"type": "boolean"` and `"type": "number"`;
+    lax Pydantic would happily accept `1` for the former and `"0.5"` for the
+    latter, so the application contract would be strictly wider than the one
+    the model was shown. `strict=True` closes that gap: bool means bool,
+    strings mean strings, enums stay exact. JSON numbers keep their normal
+    int-for-float latitude, which is what `"type": "number"` actually permits.
+
+    Not applied project-wide: the domain and wire models have their own
+    coercion needs (dates, datetimes, HTTP form values) and no provider-schema
+    counterpart to agree with.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class GroundedClaim(StrictModel):
+class TicketDraft(LLMBoundaryModel):
+    title: str = Field(max_length=settings.max_ticket_title_chars)
+    body: str = Field(max_length=settings.max_ticket_body_chars)
+    severity: Literal["low", "medium", "high"]
+
+    @field_validator("title")
+    @classmethod
+    def _title_fits_serialized_output(cls, value: str) -> str:
+        if json_string_utf8_bytes(value) > settings.max_ticket_title_json_bytes:
+            raise ValueError("ticket title exceeds its serialized JSON byte limit")
+        return value
+
+    @field_validator("body")
+    @classmethod
+    def _body_fits_serialized_output(cls, value: str) -> str:
+        if json_string_utf8_bytes(value) > settings.max_ticket_body_json_bytes:
+            raise ValueError("ticket body exceeds its serialized JSON byte limit")
+        return value
+
+
+class GroundedClaim(LLMBoundaryModel):
     """One model-authored claim: STRICTLY EXTRACTIVE. The claim IS its quote.
 
     There is no free-form text field: what ships in answer_markdown is the
@@ -76,16 +122,46 @@ class GroundedClaim(StrictModel):
     NOT claim semantic entailment.
     """
 
-    chunk_id: str = Field(min_length=1)  # the retrieved chunk this quote is from
-    quote: str = Field(min_length=1)  # that chunk's complete body — the claim itself
+    chunk_id: str = Field(
+        min_length=1,
+        max_length=settings.max_claim_chunk_id_chars,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*#[0-9]+$",
+    )
+    quote: str = Field(min_length=1, max_length=settings.max_chunk_chars)
+
+    @field_validator("quote")
+    @classmethod
+    def _quote_fits_serialized_output(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > settings.max_chunk_utf8_bytes:
+            raise ValueError("claim quote exceeds its UTF-8 evidence byte limit")
+        if json_string_utf8_bytes(value) > settings.max_chunk_json_bytes:
+            raise ValueError("claim quote exceeds its serialized JSON byte limit")
+        return value
 
 
-class AssistantDraft(StrictModel):
-    intent: str  # advisory only; never gates a tool
-    claims: list[GroundedClaim]  # empty = the model's honest "not covered" signal
-    confidence: float = Field(ge=0.0, le=1.0)  # telemetry only; not a router input
+class AssistantDraft(LLMBoundaryModel):
+    intent: Literal[
+        "equipment_question",
+        "warranty_question",
+        "ticket_request",
+        "out_of_scope",
+        "other",
+    ]  # advisory only; never gates a tool
+    claims: list[GroundedClaim] = Field(max_length=MAX_DRAFT_CLAIMS)
+    # Telemetry only; never a router input. A JSON number, finite, in [0, 1]:
+    # `allow_inf_nan=False` states the finiteness requirement outright rather
+    # than leaving it as a side effect of the range comparison, and strict mode
+    # keeps `"0.5"` and `True` out.
+    confidence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     needs_ticket: bool
     ticket_draft: TicketDraft | None = None
+
+    @model_validator(mode="after")
+    def _chunk_identities_are_unique(self) -> "AssistantDraft":
+        chunk_ids = [claim.chunk_id for claim in self.claims]
+        if len(chunk_ids) != len(set(chunk_ids)):
+            raise ValueError("duplicate chunk_id in AssistantDraft claims")
+        return self
 
 
 # --- Domain -----------------------------------------------------------------
@@ -163,11 +239,15 @@ class ApprovalEvent(StrictModel):
     Every event in the store must parse through this model, and the two
     halves must agree and the receipt digest must hash this ticket — so no
     read view can ever surface a ticket whose receipt is invalid (or vice
-    versa). A record that fails here is excluded from BOTH views entirely,
-    never exposed as a partial approval.
+    versa). A record that fails here makes the authoritative store corrupt;
+    neither view is produced until the store is deliberately repaired.
     """
 
     proposal_id: str
+    # Fingerprint of the exact server-minted, HMAC-authenticated approval
+    # token. This lets a completed retry authenticate against the durable
+    # event after the process-local pending proposal has been released.
+    approval_token_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     ticket: TicketRecord
     receipt: AuditReceipt
 

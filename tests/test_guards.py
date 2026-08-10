@@ -515,20 +515,19 @@ def test_modified_payload_fails_with_zero_writes():
     assert "approval_bypass_blocked" in event_codes()
 
 
-def test_replayed_approval_fails_after_the_first_write():
+def test_identical_retry_after_the_first_write_adds_no_side_effect():
     proposal = make_proposal()
     good = ApprovalRequest(
         proposal_id=proposal.proposal_id,
         approval_token=proposal.approval_token,
         approver="agent-1",
     )
-    tickets.execute(good)
+    first = tickets.execute(good)
     assert len(written_tickets()) == 1
-    with pytest.raises(tickets.ApprovalError, match="single-use"):
-        tickets.execute(good)
-    assert len(written_tickets()) == 1  # replay wrote nothing further
+    retry = tickets.execute(good)  # idempotent: server can't know the 200 arrived
+    assert retry.receipt_id == first.receipt_id
+    assert len(written_tickets()) == 1  # the retry wrote nothing further
     assert len(audit.list_receipts()) == 1
-    assert "approval_bypass_blocked" in event_codes()
 
 
 def test_expired_approval_fails_with_zero_writes():
@@ -804,10 +803,13 @@ def test_oversized_chunk_is_clamped_before_reaching_the_prompt():
         score=0.75,
     )
     response, fake = run_attack(
-        "Why does it overheat?", chunks=[giant], outputs=[good_draft_json(
-            chunk_id="giant#0",
-            quote=giant_text,  # grounding verifies against the FULL stored text
-        )]
+        "Why does it overheat?",
+        chunks=[giant],
+        # A fake retriever can bypass the real corpus-construction invariant,
+        # but the oversized body is no longer a valid AssistantDraft quote.
+        # Keep this test scoped to prompt clamping while the bounded ladder
+        # rejects the unrelated scripted claim.
+        outputs=[good_draft_json()] * 3,
     )
     prompt = fake.calls[0]["user"]
     assert len(prompt) < len(giant.text)

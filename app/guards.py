@@ -144,6 +144,7 @@ GuardrailEvent = Literal[
     "malformed_tool_args",  # tool args failed Pydantic validation
     "unknown_tool_blocked",  # tool name absent from the read-tool registry
     "approval_bypass_blocked",  # an approval failed verification; zero writes
+    "ticket_target_unresolved",  # ticket asked without exactly ONE device ID; no proposal
 ]
 
 # Bounded in-process ring buffer: an attacker generating events cannot grow

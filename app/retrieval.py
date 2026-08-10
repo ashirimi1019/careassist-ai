@@ -13,7 +13,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from app.config import settings
+from app.config import json_string_utf8_bytes, settings
 from app.embeddings import EmbeddingProvider, EmbeddingProviderError
 
 _DATA_DIR = Path(__file__).resolve().parents[1] / "data"
@@ -22,6 +22,10 @@ CACHE_PATH = _DATA_DIR / "embeddings.json"
 
 # Absolute ceiling on results per query, independent of config (M6).
 MAX_TOP_K = 20
+
+
+class EvidenceConfigurationError(RuntimeError):
+    """A corpus evidence unit contradicts the configured whole-output contract."""
 
 
 class Chunk(BaseModel):
@@ -78,11 +82,20 @@ def load_corpus(kb_dir: Path = KB_DIR) -> list[Chunk]:
     return chunks
 
 
-def corpus_sha256(chunks: list[Chunk]) -> str:
-    """Single key over the whole corpus: any content change changes it."""
-    per_doc = sorted({(c.doc_id, c.source_sha256) for c in chunks})
-    joined = "\n".join(f"{doc_id}:{sha}" for doc_id, sha in per_doc)
-    return hashlib.sha256(joined.encode()).hexdigest()
+def embedded_text_sha256(chunks: list[Chunk]) -> str:
+    """Fingerprint of the EXACT ordered representation that gets embedded.
+
+    Hashes the ordered (chunk_id, chunk.text) pairs — the actual strings sent
+    to the embedding provider — not the source-document bytes. A cached
+    vector is only reusable for the exact text it was computed from, so this
+    is the only honest cache key: if chunking code changes but produces
+    byte-identical chunk text, reuse is valid and the key is unchanged; if
+    chunk text changes for ANY reason — including a chunker change over
+    unchanged source bytes — the key changes and the cache misses."""
+    payload = json.dumps(
+        [[c.chunk_id, c.text] for c in chunks], ensure_ascii=False
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def cosine(a: list[float], b: list[float]) -> float:
@@ -132,7 +145,28 @@ class Retriever:
     ) -> None:
         self.provider = provider
         self.chunks = load_corpus(kb_dir)
-        self.corpus_sha256 = corpus_sha256(self.chunks)
+        oversized = [
+            (
+                chunk.chunk_id,
+                len(chunk.text),
+                len(chunk.text.encode("utf-8")),
+                json_string_utf8_bytes(chunk.text),
+            )
+            for chunk in self.chunks
+            if len(chunk.text) > settings.max_chunk_chars
+            or len(chunk.text.encode("utf-8")) > settings.max_chunk_utf8_bytes
+            or json_string_utf8_bytes(chunk.text) > settings.max_chunk_json_bytes
+        ]
+        if oversized:
+            raise EvidenceConfigurationError(
+                "whole-chunk output contract cannot represent configured corpus "
+                "evidence units under the character/UTF-8/serialized-JSON limits "
+                f"(max_chunk_chars={settings.max_chunk_chars}, "
+                f"max_chunk_utf8_bytes={settings.max_chunk_utf8_bytes}, "
+                f"max_chunk_json_bytes={settings.max_chunk_json_bytes}): "
+                f"{oversized}"
+            )
+        self.embedded_sha256 = embedded_text_sha256(self.chunks)
         self.cache_path = cache_path
         self.vectors = self._load_or_build()
         # The one expected embedding dimension. Guaranteed consistent by the
@@ -148,14 +182,37 @@ class Retriever:
                 decoded = json.loads(self.cache_path.read_text(encoding="utf-8"))
                 if isinstance(decoded, dict):
                     cached = decoded
-            except (json.JSONDecodeError, UnicodeError):
-                # A torn or non-UTF-8 cache is a miss. Rebuild it from the
-                # provider, validate the replacement, and only then cache it.
+            except (ValueError, RecursionError, UnicodeError):
+                # Malformed cache CONTENT is a MISS: this file is derived state
+                # that the corpus can always regenerate, so it is rebuilt from
+                # the provider, the replacement is validated, and only then
+                # cached. Deliberately the OPPOSITE of the authoritative
+                # approval store (app/audit.py), where malformed content fails
+                # closed as a typed 503 and the bytes are preserved as evidence
+                # — rebuilding derived state loses nothing, while quietly
+                # ignoring a corrupt authoritative record would misrepresent
+                # history.
+                #
+                # Covers every reproduced malformed-content failure mode of this
+                # boundary (tests/test_retrieval.py): json.JSONDecodeError and
+                # UnicodeDecodeError (both ValueError subclasses, kept explicit
+                # for documentation), a bare ValueError from a numeric lexeme
+                # past CPython's integer-string conversion limit, and
+                # RecursionError from pathological nesting.
+                #
+                # OSError is deliberately NOT caught: permission denied or a
+                # disk failure is INFRASTRUCTURE, not malformed content, and
+                # laundering it into a silent rebuild would mask a broken
+                # deployment. Same for provider failures below.
                 pass
         if cached is not None:
             cached_vectors = cached.get("vectors")
             if (
-                cached.get("corpus_sha256") == self.corpus_sha256
+                # The fingerprint covers the ordered (chunk_id, chunk.text)
+                # pairs actually embedded plus (below) the provider/model
+                # identity — never just source-document hashes, so a chunker
+                # change over identical source bytes still misses.
+                cached.get("embedded_sha256") == self.embedded_sha256
                 and cached.get("provider") == self.provider.name
                 and isinstance(cached_vectors, dict)
                 and set(cached_vectors) == set(chunk_ids)
@@ -184,7 +241,7 @@ class Retriever:
         self.cache_path.write_text(
             json.dumps(
                 {
-                    "corpus_sha256": self.corpus_sha256,
+                    "embedded_sha256": self.embedded_sha256,
                     "provider": self.provider.name,
                     "vectors": vectors,
                 }

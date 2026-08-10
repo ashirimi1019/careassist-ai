@@ -31,13 +31,19 @@ Python ≥ 3.11. Dependencies are deliberately few: `fastapi`, `uvicorn`, `pydan
 ## Run the checks — no credentials, no network
 
 ```bash
-uv run pytest -q             # 316 tests
-uv run python -m evals.run   # 22 eval cases, 7 categories, gates enforced
+uv run pytest -q             # 503 tests
+uv run python -m evals.run   # 29 eval cases, 7 categories, gates enforced
 ```
 
 Both run entirely offline and both fail loudly rather than skipping. `python -m evals.run` exits non-zero if any case or any gate fails, and rewrites `evals/baseline.json` and `evals/BASELINE.md`.
 
 Useful flags: `--only RT-001,GA-002` to filter (writes no artifacts), `--no-save` to print only, `--embeddings live` to run retrieval against the real provider instead of the offline embedder.
+
+The Anthropic adapter has one paid, explicitly opt-in smoke test. Normal
+`uv run pytest -q` excludes it and remains offline. To request the single
+bounded call deliberately, run `uv run pytest -q -m live
+tests/test_live_anthropic.py`; it skips when `ANTHROPIC_API_KEY` is absent,
+uses no retries, and has a 20-second timeout. Running it incurs provider cost.
 
 ## Run the app — this one needs credentials
 
@@ -63,13 +69,13 @@ Both keys must be **real environment variables**. The `.env` file is read by `py
 
 | | Offline | Needs a live key |
 |---|---|---|
-| Unit and integration suites | ✅ all 316 | — |
-| Eval suite and gates | ✅ all 22 cases | — |
+| Unit and integration suites | ✅ all 503 | — |
+| Eval suite and gates | ✅ all 29 cases | — |
 | Warranty math, approval, HMAC, audit receipts | ✅ | — |
 | Corpus embeddings | ✅ committed in `data/embeddings.json` (real `text-embedding-3-small` vectors) | only if `data/kb/` changes |
 | Query embedding, answer drafting | ❌ | ✅ |
 
-⚠️ **Editing any file under `data/kb/` invalidates the committed embedding cache** — the cache is keyed by corpus SHA-256 — and the next boot re-embeds the whole corpus against a live OpenAI key. Do not touch the corpus without one.
+⚠️ **Editing any file under `data/kb/` invalidates the committed embedding cache** — the cache is fingerprinted over the exact chunk text that was embedded (ordered chunk ids + chunk bodies + provider/model) — and the next boot re-embeds the whole corpus against a live OpenAI key. Do not touch the corpus without one.
 
 ## Demonstrating the approval boundary safely
 
@@ -77,8 +83,8 @@ The load-bearing property is that **a single LLM turn can never create a ticket*
 
 1. Ask `Open a ticket for DEV-1042, it keeps overheating.` → `status=awaiting_approval` with a proposal card. **Nothing has been written**: `GET /audit` is still empty and no approval event exists in `data/audit.jsonl`.
 2. Click **Approve** → `POST /approve` verifies an HMAC token the server minted with a key no prompt has ever contained, then persists **one approval event** carrying both the ticket record and its audit receipt (`payload_sha256` included) — the ticket and audit views both derive from that single record, so neither can exist without the other. The recorded actor is the server-owned label `unauthenticated_demo_approver`; the caller-supplied `approver` string is never treated as identity (there is no auth layer, so recording it as one would be a lie).
-3. Click **Approve** again on the same card, replay the request, or race two approvals concurrently → **403, zero writes** for the loser: the whole check-recover-persist-mark sequence runs under one application lock, and tokens are single-use, expire after 10 minutes, and bind the exact payload — change the severity after signing and the MAC fails. (The lock is the single-process answer; a multi-process deployment needs datastore-level uniqueness on `proposal_id`, stated in `app/tools/tickets.py`.)
-4. If a persistence attempt fails, the response is a **503 and retrying is safe**: a write that never landed left neither ticket nor receipt, and a write that landed but whose acknowledgement was lost is recovered idempotently — the retry returns the *existing* receipt with the same ticket ID, never a duplicate, even when the retry arrives after the token's expiry (recovery of a completed operation is not a new execution). Scope caveat: the event log survives a restart but the proposal store is memory-resident, so recovery works only while the proposing process is still running — retrying the original approval request after a restart is not supported.
+3. Click **Approve** again on the same card, retry the identical request, or race two approvals concurrently → **exactly one ticket is ever written**. The whole check-recover-persist sequence runs under one application lock, so one `ApprovalEvent` is persisted and every identical valid retry idempotently returns the *same* receipt (the server cannot know whether the previous HTTP 200 reached the client, so it does not pretend to). Tokens still expire after 10 minutes for *new* executions and bind the exact payload — change the severity after signing and the MAC fails with 403 and zero writes. (The lock is the single-process answer; a multi-process deployment needs datastore-level uniqueness on `proposal_id`, stated in `app/tools/tickets.py`.)
+4. If a persistence attempt fails, the response is a **503 and retrying is safe**: a write that never landed left neither ticket nor receipt, and a write that landed but whose acknowledgement was lost is recovered idempotently — the retry returns the *existing* receipt with the same ticket ID, never a duplicate, even when the retry arrives after the token's expiry (recovery of a completed operation is not a new execution). The in-memory store retains process-lifetime proposal state only while approval may still need execution or acknowledgement recovery. A normal successful acknowledgement releases it immediately; an ambiguous post-persistence failure may retain it until retry or reaping resolves the state. Pending approvals do not survive restart. Completed retries do: the authoritative `ApprovalEvent` stores a fingerprint of the already-verified token and is sufficient to authenticate the identical retry without an in-process replay set.
 
 The whole boundary is exercised offline by `uv run pytest -q tests/test_approval.py` and by the four `approval_policy` eval cases, which drive the real HTTP surface. No API key is involved on that path — `POST /approve` makes zero model calls, and `app/tools/tickets.py` imports nothing that could reach one.
 

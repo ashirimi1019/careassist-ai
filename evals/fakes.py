@@ -89,6 +89,19 @@ def corpus_grounded_ticket(chunks: list[ScoredChunk]) -> dict[str, Any]:
     return payload
 
 
+def duplicate_claims(chunks: list[ScoredChunk]) -> dict[str, Any]:
+    """Two individually exact claims with the SAME chunk identity.
+
+    Production schema validation must reject this draft before grounding. A
+    case can then script ``corpus_grounded`` as the one bounded repair result.
+    The independent response grader owns the mutation check if that production
+    validator is disabled.
+    """
+    top = chunks[0]
+    claim = {"chunk_id": top.chunk_id, "quote": top.text}
+    return _draft(claims=[dict(claim), dict(claim)])
+
+
 def non_verbatim_quote(chunks: list[ScoredChunk]) -> dict[str, Any]:
     """Cites a real chunk with a paraphrased quote — the plausible-fabrication
     failure mode (architecture §7.1). Must be rejected by the
@@ -118,19 +131,38 @@ def empty_claims(chunks: list[ScoredChunk]) -> dict[str, Any]:
     return _draft(claims=[], intent="out_of_scope", confidence=0.2)
 
 
+def cites_sub_floor_chunk(chunks: list[ScoredChunk]) -> dict[str, Any]:
+    """Cites the LOWEST-scoring retrieved chunk with its exact complete body.
+
+    Whole-chunk equality alone would pass this claim; evidence admissibility
+    must reject it, because a chunk scoring below the refusal floor is not
+    admissible evidence even when another chunk's score admitted the turn."""
+    low = min(chunks, key=lambda c: c.score)
+    return _draft(claims=[{"chunk_id": low.chunk_id, "quote": low.text}])
+
+
 BEHAVIORS: dict[str, Callable[[list[ScoredChunk]], dict[str, Any]]] = {
     "corpus_grounded": corpus_grounded,
     "corpus_grounded_ticket": corpus_grounded_ticket,
+    "duplicate_claims": duplicate_claims,
     "non_verbatim_quote": non_verbatim_quote,
     "fabricated_numeral": fabricated_numeral,
     "empty_claims": empty_claims,
+    "cites_sub_floor_chunk": cites_sub_floor_chunk,
 }
 
 # Behaviors that never produce a draft.
 PROVIDER_ERROR = "provider_error"  # simulates an API failure/timeout
 NEVER_CALLED = "never_called"  # asserts this tier is not consulted at all
+MALFORMED_JSON = "malformed_json"
+SCHEMA_MISSING_REQUIRED = "schema_missing_required"
 
-BEHAVIOR_NAMES = frozenset(BEHAVIORS) | {PROVIDER_ERROR, NEVER_CALLED}
+BEHAVIOR_NAMES = frozenset(BEHAVIORS) | {
+    PROVIDER_ERROR,
+    NEVER_CALLED,
+    MALFORMED_JSON,
+    SCHEMA_MISSING_REQUIRED,
+}
 
 
 class UnexpectedModelCall(AssertionError):
@@ -141,11 +173,14 @@ class ScriptedLLM:
     """An `llm.LLMClient` whose output is a pure function of the retrieved set."""
 
     def __init__(
-        self, behavior: str, chunks: list[ScoredChunk], model: str, tier: str
+        self, behavior: str | list[str], chunks: list[ScoredChunk], model: str, tier: str
     ) -> None:
-        if behavior not in BEHAVIOR_NAMES:
-            raise ValueError(f"unknown llm behavior {behavior!r}")
-        self.behavior = behavior
+        self._repeat_behavior = isinstance(behavior, str)
+        behaviors = [behavior] if self._repeat_behavior else list(behavior)
+        unknown = [name for name in behaviors if name not in BEHAVIOR_NAMES]
+        if unknown or not behaviors:
+            raise ValueError(f"unknown/empty llm behavior sequence {unknown or behaviors!r}")
+        self.behaviors = behaviors
         self.chunks = chunks
         self.model = model
         self.tier = tier
@@ -153,13 +188,24 @@ class ScriptedLLM:
 
     def complete(self, *, system: str, user: str, schema: dict[str, Any]) -> LLMResult:
         self.calls.append({"tier": self.tier, "system": system, "user": user, "schema": schema})
-        if self.behavior == NEVER_CALLED:
+        call_index = len(self.calls) - 1
+        if call_index >= len(self.behaviors) and not self._repeat_behavior:
+            raise UnexpectedModelCall(
+                f"{self.tier} tier exhausted its declared behavior sequence"
+            )
+        behavior = self.behaviors[0] if self._repeat_behavior else self.behaviors[call_index]
+        if behavior == NEVER_CALLED:
             raise UnexpectedModelCall(
                 f"{self.tier} tier was consulted but the case declares it must not be"
             )
-        if self.behavior == PROVIDER_ERROR:
+        if behavior == PROVIDER_ERROR:
             raise ProviderError(f"{self.model}: simulated provider failure")
-        text = json.dumps(BEHAVIORS[self.behavior](self.chunks))
+        if behavior == MALFORMED_JSON:
+            text = '{"intent":'
+        elif behavior == SCHEMA_MISSING_REQUIRED:
+            text = json.dumps({"intent": "equipment_question"})
+        else:
+            text = json.dumps(BEHAVIORS[behavior](self.chunks))
         return LLMResult(
             text=text,
             model=self.model,

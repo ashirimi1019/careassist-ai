@@ -483,8 +483,10 @@ function approveProposal(turn) {
         if (!response.ok) {
           // 403 = rejected before any write attempt (server guarantees zero
           // writes on that path). Anything else = the approval did not
-          // complete; the server recorded nothing as executed, so retrying
-          // the same token is safe and a completed approval replays as 403.
+          // complete as far as this client can tell; retrying the identical
+          // request is always safe — the server persists at most one event
+          // per proposal and an identical valid retry returns the same
+          // receipt instead of a duplicate.
           var outcome = response.status === 403
             ? "rejected — this request wrote nothing."
             : "did not complete — no ticket was confirmed; retrying is safe.";
@@ -501,7 +503,7 @@ function approveProposal(turn) {
           setState(turn, "error");
           return;
         }
-        TOKENS.delete(proposalId); // single-use, mirroring the server
+        TOKENS.delete(proposalId); // done: one side effect per proposal, receipt rendered
         renderReceipt(turn, data);
       });
     })

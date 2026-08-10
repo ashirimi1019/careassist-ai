@@ -12,6 +12,9 @@ the whole-chunk contract none of those strings equal the chunk body, so
 every one of them must fail.
 """
 
+import pytest
+from pydantic import ValidationError
+
 from app.grounding import verify
 from app.retrieval import ScoredChunk
 from app.schemas import AssistantDraft, GroundedClaim
@@ -63,6 +66,31 @@ def test_complete_chunk_body_passes_and_builds_citation():
     assert c.quote == CHUNKS[0].text  # the citation IS the complete chunk body
     assert c.doc_id == "handpiece-x200"
     assert c.score == 0.8
+
+
+def test_duplicate_chunk_identity_is_invalid_in_one_assistant_draft():
+    duplicate = claim("handpiece-x200#1", CHUNKS[0].text)
+
+    with pytest.raises(ValidationError, match="duplicate chunk_id"):
+        draft([duplicate, duplicate])
+
+
+def test_two_different_valid_chunk_identities_are_allowed():
+    result = verify(
+        draft(
+            [
+                claim("handpiece-x200#1", CHUNKS[0].text),
+                claim("warranty-plans#0", CHUNKS[1].text),
+            ]
+        ),
+        CHUNKS,
+    )
+
+    assert result.ok, result.errors
+    assert [citation.chunk_id for citation in result.citations] == [
+        "handpiece-x200#1",
+        "warranty-plans#0",
+    ]
 
 
 def test_single_sentence_of_a_larger_chunk_fails():
