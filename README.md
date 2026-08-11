@@ -31,7 +31,7 @@ Python ≥ 3.11. Dependencies are deliberately few: `fastapi`, `uvicorn`, `pydan
 ## Run the checks — no credentials, no network
 
 ```bash
-uv run pytest -q             # 503 tests
+uv run pytest -q             # 517 tests
 uv run python -m evals.run   # 29 eval cases, 7 categories, gates enforced
 ```
 
@@ -64,6 +64,19 @@ Every provider misconfiguration is a 503 that names the missing variable, checke
 Both keys must be **real environment variables**. The `.env` file is read by `pydantic-settings` for `CAREASSIST_*` settings only (thresholds, model aliases, `CAREASSIST_HMAC_SECRET`); it does not feed provider credentials.
 
 `GET /`, `/docs`, `/healthz`, `/audit`, `/devices/{id}` and every rejection path (413 oversized, 403 credential-seeking) work with no credentials at all — admission and the static page are checked before any provider is constructed.
+
+### The UI: fifteen scenarios and an engineering trace
+
+The page carries a scenario bank — fifteen prompts across Dental Equipment, Imaging & Scanning, Warranty, Ticketing, and Safety & Edge Cases. A click loads the prompt into the composer; it does not send, so the only path to the network is still the submit handler. The button's text **is** the prompt, verbatim. `tests/test_demo_scenarios.py` fails the build if any of them names a device ID absent from `data/devices.json` or a device family `data/kb/` does not document — an attractive-sounding question the corpus cannot answer is a test failure, not a demo surprise.
+
+Every turn carries an always-visible involvement badge and a collapsed **engineering trace** grouped into AI involvement, execution path, retrieval and evidence, model routing, tools, and guardrails and authorization. Every value is a field the backend already returns; nothing is derived in JavaScript beyond `model_calls`.
+
+Two things the panel deliberately does **not** do:
+
+- **It never names a provider.** No response field carries one — "Anthropic" exists only as a class name in `app/llm.py` — so the panel renders the model IDs the backend actually reports and says nothing more. A test forbids a hardcoded vendor or tier name in the page.
+- **It never reports a model when none ran.** `metering.model` and `metering.initial_model` carry the configured tier alias *even on the zero-model-call refusal path*, because `_respond` falls back to `initial_model` when the per-call meter is empty. `model_calls` is the only authority for "was a model involved", and both model rows are gated on it. Ask `What's your refund policy for orthodontic aligners?` and the panel reads `ai used NO · model calls 0 · $0.000000` with both model rows showing `not invoked` — the retrieval floor refused before the model client was touched.
+
+The trace also declines to claim things the response cannot prove. All four refusal paths emit identical text and carry no discriminator, so the `path` row names the observable route rather than a cause — with the one exception that is unambiguous, since a refusal with zero attempted calls can only be the pre-model evidence gate.
 
 ### What works offline vs. live
 
@@ -107,5 +120,5 @@ data/       kb/ corpus · devices.json · embeddings.json (cached vectors)
 evals/      cases.yaml · runner · deterministic graders · committed baseline
 static/     index.html — the whole UI, one file, no build step
 tests/      warranty, grounding, router, guards, pipeline, tools,
-            approval, retrieval, embeddings, evals, ui
+            approval, retrieval, embeddings, evals, ui, demo scenarios
 ```
