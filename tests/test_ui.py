@@ -58,6 +58,17 @@ def function_body(source: str, name: str) -> str:
     return source[start:] if end == -1 else source[start:end]
 
 
+def statements(source: str) -> str:
+    """`source` with `//` comments dropped — what the code does, not what it says.
+
+    A slice from `function_body` runs to the next top-level declaration, so it
+    carries the following function's leading comment block. Assertions about
+    which identifiers a function *consults* have to ignore prose, or they fail
+    on documentation that merely mentions the word.
+    """
+    return "\n".join(re.sub(r"//.*$", "", line) for line in source.splitlines())
+
+
 # --- the route ---------------------------------------------------------------
 
 
@@ -372,3 +383,111 @@ def test_rejected_proposal_leaves_no_trace(monkeypatch):
     client.post("/chat", json={"session_id": "ui-test", "message": "Open a ticket for DEV-1001"})
     assert audit.list_tickets() == []
     assert client.get("/audit").json() == []
+
+
+# --- the AI-involvement panel ------------------------------------------------
+#
+# `Metering.model` and `Metering.initial_model` are populated from the
+# configured tier alias even on the zero-model-call refusal path — pipeline
+# `_respond` falls back to `initial_model` when the per-call meter is empty. So
+# a model name in the payload is NOT evidence that a model ran, and rendering
+# one unconditionally states something false. `model_calls` is the only
+# authority. These guard that gate, and that no substitute for it creeps in.
+
+
+def test_model_identity_is_gated_on_model_calls(page):
+    body = script(page)
+    # The gate is a named function, so it is one place to audit rather than a
+    # condition repeated per row.
+    gate = function_body(body, "modelLabel")
+    assert '"not invoked"' in gate, "modelLabel must have a not-invoked branch"
+    render = function_body(body, "renderTrace")
+    for field in ("initial_model", "model"):
+        assert f"modelLabel(calls, m.{field})" in render, (
+            f"metering.{field} must be rendered through the model_calls gate"
+        )
+    # ...and `calls` is model_calls itself, not some other quantity.
+    assert "var calls = m.model_calls;" in render
+
+
+def test_ai_used_is_derived_from_model_calls_alone(page):
+    body = script(page)
+    verdict = statements(function_body(body, "aiUsedLabel"))
+    assert '"YES"' in verdict and '"NO"' in verdict
+    # The only input is the call count. A verdict that consulted a model name,
+    # a status, or the model's self-reported confidence would be claiming
+    # authority the response does not grant it. Comments are stripped first:
+    # this is a check on what the code does, not on what it says.
+    assert "calls" in verdict
+    for forbidden in ("model", "status", "confidence", "citation", "token"):
+        assert forbidden not in verdict, f"aiUsedLabel must not consult {forbidden}"
+
+
+def test_involvement_summary_reads_only_real_metering_fields(page):
+    """Same anti-drift guard the trace has, extended to the always-visible badge."""
+    body = script(page)
+    got = {
+        match.group(1)
+        for match in re.finditer(r"\bm\.([a-z_][a-z0-9_]*)\b", function_body(body, "renderInvolvement"))
+    }
+    assert got, "renderInvolvement reads no metering fields — the badge drifted"
+    assert not got - set(Metering.model_fields), (
+        f"renderInvolvement reads fields that do not exist: {got - set(Metering.model_fields)}"
+    )
+
+
+def test_involvement_summary_is_wired_to_the_response(page):
+    """The badge is fed the real payload, not a value assembled elsewhere."""
+    render = function_body(script(page), "renderChatResponse")
+    assert "var m = (data && data.metering) || {};" in render
+    assert "renderInvolvement(" in render and ", m);" in render
+
+
+def test_no_provider_or_tier_constant_is_rendered(page):
+    """The response carries no provider field, so the page may not invent one.
+
+    Model identity is shown by rendering `metering.model` — the id the backend
+    actually reports. A hardcoded vendor or tier name would be a UI-side
+    constant dressed as per-request telemetry.
+    """
+    for invented in ("Anthropic", "anthropic", "OpenAI", "Voyage", "voyage", "GPT", "Haiku", "Sonnet"):
+        assert invented not in page, f"page hardcodes a provider/tier name: {invented}"
+
+
+def test_trace_is_secondary_by_default(page):
+    """Engineering detail is collapsed; the involvement summary is not."""
+    body = script(page)
+    render = function_body(body, "renderTrace")
+    assert "details.open" not in render, "the trace must not force itself open"
+    # The headline verdict stays visible without a click, so the zero-model-call
+    # case is legible at a glance rather than only to someone who expands it.
+    assert 'el("span", "involvement")' in script(page)
+    assert ".involvement[data-used=" in page, "the badge needs a used/not-used treatment"
+
+
+# --- the scenario bank -------------------------------------------------------
+
+
+def test_scenario_buttons_only_fill_the_composer(page):
+    """A scenario click is a keystroke shortcut, not a request.
+
+    `sendMessage` is pinned to exactly two occurrences elsewhere in this file;
+    this asserts the mechanism directly, so the scenario bank cannot become a
+    third way to reach the network.
+    """
+    body = script(page)
+    delegate = body[body.index('document.addEventListener("click"') :]
+    branch = delegate[delegate.index('if (action === "example")') :]
+    branch = branch[: branch.index("return;")]
+    assert "messageBox.value = button.textContent;" in branch
+    for forbidden in ("fetch(", "postJson", "sendMessage(", "requestSubmit", "submit("):
+        assert forbidden not in branch, f"scenario click reaches {forbidden}"
+
+
+def test_every_scenario_is_a_static_inert_button(page):
+    buttons = re.findall(r'<button type="button" data-action="example"[^>]*>', page)
+    assert len(buttons) >= 12, f"expected the full scenario bank, found {len(buttons)}"
+    for tag in buttons:
+        # type="button" keeps a click out of the form's submit path entirely.
+        assert 'type="button"' in tag
+        assert "onclick" not in tag, "scenarios must go through the click delegate"
