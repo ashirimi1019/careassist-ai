@@ -443,6 +443,50 @@ def test_involvement_summary_is_wired_to_the_response(page):
     assert "renderInvolvement(" in render and ", m);" in render
 
 
+def test_metering_labels_are_scoped_to_generative_calls(page):
+    """`model_calls` counts GENERATIVE calls; the panel may not imply otherwise.
+
+    `Retriever.retrieve` embeds the query through the embedding provider on
+    every `/chat` turn, before the refusal gate, and that call reaches neither
+    `metering.model_calls` nor `metering.cost_usd_estimated`. So a turn with
+    `model_calls == 0` did still perform remote inference, and any label that
+    presents the figures as total AI involvement — "NO AI", "no model call
+    made", a bare "$0.000000" read as total cost — is false.
+
+    This pins the corrected vocabulary and the explicit exclusion notice, so
+    the looser wording cannot come back unnoticed.
+    """
+    for banned in ('"NO AI"', '"AI USED"', "no model call made", "without a model call"):
+        assert banned not in page, f"unscoped AI claim is back: {banned}"
+
+    body = script(page)
+    # The badge and the trace row both say LLM, not AI.
+    assert '"LLM USED" : "NO LLM CALL"' in body
+    assert '["llm used"' in body
+    # Every headline figure names generation explicitly.
+    assert '" generative calls"' in body
+    assert '" generation"' in body
+    assert "model_calls (generative)" in body
+    assert "cost_usd_estimated (generation)" in body
+    # And the exclusion is stated outright rather than left to inference.
+    assert "not included above" in body
+    assert "retrieval query embedding" in body
+
+
+def test_the_embedding_exclusion_notice_invents_no_number(page):
+    """The exclusion is a scope statement, not a fabricated measurement.
+
+    The response carries no embedding count, token count or price, so the row
+    must not present one. It may say a category of work is excluded; it may not
+    say how much of it there was.
+    """
+    body = script(page)
+    row = body[body.index("not included above") :]
+    row = row[: row.index("]]")]
+    assert "cost" not in row and "$" not in row, "the exclusion row implies a price"
+    assert not re.search(r"\d", row), "the exclusion row states a number it cannot know"
+
+
 def test_no_provider_or_tier_constant_is_rendered(page):
     """The response carries no provider field, so the page may not invent one.
 

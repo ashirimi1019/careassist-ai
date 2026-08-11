@@ -338,10 +338,13 @@
 
     <div class="empty">
       Pick a scenario on the left, or type a question. Every answer carries its
-      evidence and an <b>engineering trace</b>: which model tier ran (or that
-      <b>none did</b>), how many calls, the tokens and estimated cost, the
-      retrieval score, the deterministic tools invoked, and whether anything
-      was written. Nothing here is a real device or a real clinic.
+      evidence and an <b>engineering trace</b>: which generative model tier ran
+      (or that <b>none did</b>), how many calls, the generation tokens and
+      estimated cost, the retrieval score, the deterministic tools invoked, and
+      whether anything was written. Those figures cover <b>generative</b> calls
+      only — retrieval embeds every query separately, and the trace names that
+      exclusion rather than counting it as zero. Nothing here is a real device
+      or a real clinic.
     </div>
 
     <form id="composer" autocomplete="off">
@@ -537,11 +540,20 @@ function renderProposal(turn, proposal) {
   body(turn).appendChild(card);
 }
 
-// `metering.model` and `metering.initial_model` carry the CONFIGURED tier alias
-// even when the request made no model call at all — the pipeline falls back to
-// the initial tier when its per-call meter is empty. So a model name in the
-// payload is not evidence that a model ran. `model_calls` is the only
-// authority, and every model-identity row is gated on it.
+// SCOPE OF EVERY FIGURE IN THIS PANEL: `metering.model_calls` counts
+// GENERATIVE calls only — the ones the pipeline funds through its call budget.
+// Retrieval separately embeds the query through the embedding provider on
+// every turn, before the refusal gate, and that call is metered nowhere: it
+// reaches neither `model_calls` nor `cost_usd_estimated`. So "no LLM call"
+// here means no GENERATIVE call, not "no inference of any kind". The panel
+// states that exclusion outright rather than letting a viewer read a zero as
+// "nothing ran".
+//
+// `metering.model` and `metering.initial_model` carry the CONFIGURED tier
+// alias even when the request made no generative call at all — the pipeline
+// falls back to the initial tier when its per-call meter is empty. So a model
+// name in the payload is not evidence that a model ran. `model_calls` is the
+// only authority, and every model-identity row is gated on it.
 function modelLabel(calls, name) {
   if (!(typeof calls === "number" && calls > 0)) return "not invoked";
   return name || "—";
@@ -553,25 +565,25 @@ function aiUsedLabel(calls) {
 }
 
 // Names only what the response actually proves: the outcome, and whether any
-// model call was attempted. It does NOT claim which refusal path ran — the
-// pipeline emits identical refusal text from four places and the response
+// generative call was attempted. It does NOT claim which refusal path ran —
+// the pipeline emits identical refusal text from four places and the response
 // carries no discriminator — with one exception that is unambiguous: a refusal
-// with zero attempted calls can only be the pre-model evidence gate, because
-// every other refusal happens downstream of the first draft.
+// with zero attempted calls can only be the pre-generation evidence gate,
+// because every other refusal happens downstream of the first draft.
 function pathLabel(status, calls) {
   var n = typeof calls === "number" ? calls : 0;
   if (status === "refused") {
     return n === 0
-      ? "deterministic refusal — no admissible evidence, no model call made"
-      : "refused after " + n + " model call(s) — the bounded ladder produced no groundable draft";
+      ? "deterministic refusal — no admissible evidence; refused before any generative call"
+      : "refused after " + n + " generative call(s) — the bounded ladder produced no shippable answer";
   }
   if (status === "awaiting_approval") {
     return "ticket drafted — execution withheld pending human approval";
   }
   if (status === "answered") {
     return n === 0
-      ? "answered without a model call"
-      : "grounded answer over " + n + " model call(s)";
+      ? "answered without a generative call"
+      : "grounded answer over " + n + " generative call(s)";
   }
   return "—";
 }
@@ -627,13 +639,18 @@ function renderTrace(container, data) {
   var details = el("details", "trace");
   details.appendChild(el("summary", null, "Engineering trace"));
   var groups = [
-    ["AI involvement", [
-      ["ai used", aiUsedLabel(calls), used ? "hot" : "cold"],
-      ["model calls", typeof calls === "number" ? calls : "—"],
+    ["LLM involvement (generative calls only)", [
+      ["llm used", aiUsedLabel(calls), used ? "hot" : "cold"],
+      ["model_calls (generative)", typeof calls === "number" ? calls : "—"],
       ["model (start)", modelLabel(calls, m.initial_model)],
       ["model (final)", modelLabel(calls, m.model)],
-      ["tokens in / out", (m.input_tokens != null ? m.input_tokens : "—") + " / " + (m.output_tokens != null ? m.output_tokens : "—")],
-      ["cost_usd_estimated", costLabel(m.cost_usd_estimated)]
+      ["generation tokens in / out", (m.input_tokens != null ? m.input_tokens : "—") + " / " + (m.output_tokens != null ? m.output_tokens : "—")],
+      ["cost_usd_estimated (generation)", costLabel(m.cost_usd_estimated)],
+      // Static scope statement, not a measurement — the same class of claim as
+      // the "write path" row below. It says only that a category of work sits
+      // outside the figures above; it invents no count, no token and no price,
+      // because the response carries none for it.
+      ["not included above", "the retrieval query embedding — issued on every /chat turn, metered nowhere", "wide"]
     ]],
     ["Execution path", [
       ["outcome", (data && data.status) || "—"],
@@ -669,17 +686,19 @@ function renderTrace(container, data) {
 }
 
 // The always-visible summary of the same authoritative numbers the trace
-// expands on, so "did this cost a model call?" is answerable without a click.
+// expands on, so "did this turn cost a generative call?" is answerable without
+// a click. Every label is scoped to generation: the retrieval query embedding
+// sits outside all three figures, and the expanded trace says so explicitly.
 function renderInvolvement(head, m) {
   var calls = m.model_calls;
   var used = typeof calls === "number" && calls > 0;
   var badge = el("span", "involvement");
   badge.dataset.used = used ? "yes" : "no";
-  badge.appendChild(el("span", "ai", used ? "AI USED" : "NO AI"));
+  badge.appendChild(el("span", "ai", used ? "LLM USED" : "NO LLM CALL"));
   badge.appendChild(el("span", "sep", "·"));
-  badge.appendChild(el("span", null, (typeof calls === "number" ? calls : "?") + " calls"));
+  badge.appendChild(el("span", null, (typeof calls === "number" ? calls : "?") + " generative calls"));
   badge.appendChild(el("span", "sep", "·"));
-  badge.appendChild(el("span", null, costLabel(m.cost_usd_estimated)));
+  badge.appendChild(el("span", null, costLabel(m.cost_usd_estimated) + " generation"));
   head.insertBefore(badge, head.querySelector(".pill"));
 }
 
